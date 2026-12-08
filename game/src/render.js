@@ -4,6 +4,10 @@
 // a third of its size. The table fills the frame height on the left; the one
 // side panel on the right carries the score and, per scene, the title or the
 // buttons. No lists, no rules text, no fine print.
+//
+// The centrepiece is a volcano, not an orb: a broad dark-rock cone with a
+// jagged crater mouth of molten lava at its top, and the dragon coiled around
+// the cone's base and slope, its neck rising beside the crater.
 
 import {
   ARCH, BALL_R, BUMPERS, COL, CRATER, DRAGON_CHEST, DRAGON_HEAD, FIELD,
@@ -21,6 +25,10 @@ export function buttonsFor(screen) {
   if (screen === 'over') return [{ ...BTN_AGAIN, act: ACT_CONFIRM }];
   return [];
 }
+
+// The crater mouth sits just above the crater's collision heart: the lava
+// the player sees is the lava the ball can fall into.
+const MOUTH = { x: CRATER.x, y: CRATER.y - 12 };
 
 // ------------------------------------------------------------- primitives --
 
@@ -46,6 +54,12 @@ function poly(ctx, pts) {
   ctx.closePath();
 }
 
+function line(ctx, pts) {
+  ctx.beginPath();
+  ctx.moveTo(pts[0].x, pts[0].y);
+  for (let i = 1; i < pts.length; i++) ctx.lineTo(pts[i].x, pts[i].y);
+}
+
 function label(ctx, str, x, y, size, fill, opts = {}) {
   ctx.font = `${opts.weight || 900} ${size}px "Arial Black", Arial, sans-serif`;
   ctx.textAlign = opts.align || 'center';
@@ -68,6 +82,22 @@ function lavaGradient(ctx, y0, y1) {
   return g;
 }
 
+// A closed rocky blob: points around an ellipse whose radii wobble by the
+// given jitter table, so rims and lava pools never read as perfect circles.
+function jaggedBlob(ctx, cx, cy, rx, ry, jitters, phase = 0) {
+  const n = jitters.length;
+  ctx.beginPath();
+  for (let i = 0; i < n; i++) {
+    const a = ((i + phase) / n) * Math.PI * 2;
+    const j = jitters[i % n];
+    const x = cx + Math.cos(a) * rx * j;
+    const y = cy + Math.sin(a) * ry * j;
+    if (i === 0) ctx.moveTo(x, y);
+    else ctx.lineTo(x, y);
+  }
+  ctx.closePath();
+}
+
 // Static rock texture, generated once from a fixed seed.
 let rockDots = null;
 function getRockDots() {
@@ -86,6 +116,52 @@ function getRockDots() {
 }
 
 // ----------------------------------------------------------------- table --
+
+// Broken rock shards and thin lava cracks scattered over the lower-mid
+// floor, between the MAGMA stones and the slingshots. Pure decoration: the
+// ball rolls over them, and they keep clear of the announcement slot.
+const FLOOR_SHARDS = [
+  [{ x: 136, y: 574 }, { x: 150, y: 554 }, { x: 166, y: 568 }, { x: 158, y: 582 }, { x: 142, y: 582 }],
+  [{ x: 184, y: 608 }, { x: 198, y: 592 }, { x: 212, y: 604 }, { x: 204, y: 614 }, { x: 190, y: 614 }],
+  [{ x: 314, y: 597 }, { x: 325, y: 585 }, { x: 335, y: 594 }, { x: 329, y: 601 }, { x: 320, y: 601 }],
+  [{ x: 592, y: 603 }, { x: 603, y: 591 }, { x: 613, y: 600 }, { x: 607, y: 607 }, { x: 598, y: 607 }],
+  [{ x: 662, y: 564 }, { x: 678, y: 546 }, { x: 692, y: 560 }, { x: 684, y: 572 }, { x: 668, y: 572 }],
+  [{ x: 770, y: 598 }, { x: 784, y: 582 }, { x: 798, y: 594 }, { x: 790, y: 604 }, { x: 776, y: 604 }],
+];
+const FLOOR_CRACKS = [
+  [{ x: 98, y: 548 }, { x: 112, y: 557 }, { x: 106, y: 570 }, { x: 118, y: 580 }],
+  [{ x: 298, y: 546 }, { x: 310, y: 553 }, { x: 304, y: 564 }],
+  [{ x: 706, y: 546 }, { x: 718, y: 554 }, { x: 712, y: 566 }],
+  [{ x: 838, y: 600 }, { x: 826, y: 610 }, { x: 832, y: 622 }],
+];
+
+function drawFloorDecor(ctx) {
+  for (const shard of FLOOR_SHARDS) {
+    poly(ctx, shard);
+    ctx.fillStyle = '#241a10';
+    ctx.fill();
+    ctx.lineWidth = 2;
+    ctx.strokeStyle = '#0a0603';
+    ctx.stroke();
+    // One lava-lit edge per shard.
+    ctx.beginPath();
+    ctx.moveTo(shard[0].x, shard[0].y);
+    ctx.lineTo(shard[1].x, shard[1].y);
+    ctx.lineWidth = 2;
+    ctx.strokeStyle = 'rgba(232,62,12,0.55)';
+    ctx.stroke();
+  }
+  for (const crack of FLOOR_CRACKS) {
+    line(ctx, crack);
+    ctx.lineWidth = 3;
+    ctx.strokeStyle = 'rgba(232,62,12,0.6)';
+    ctx.stroke();
+    line(ctx, crack);
+    ctx.lineWidth = 1.5;
+    ctx.strokeStyle = 'rgba(255,122,26,0.85)';
+    ctx.stroke();
+  }
+}
 
 function drawTableBase(ctx, state) {
   // Rock slab with a glowing lava rim.
@@ -122,6 +198,9 @@ function drawTableBase(ctx, state) {
     ctx.fill();
   }
   ctx.globalAlpha = 1;
+
+  // Shards and hairline lava cracks on the lower-mid floor.
+  drawFloorDecor(ctx);
 
   // The top arch, drawn as a lava-lit rock rim.
   ctx.beginPath();
@@ -235,45 +314,51 @@ function drawStones(ctx, state) {
   }
 }
 
-function drawCraterPool(ctx, glow) {
-  // Outer glow when the dragon's charge runs high.
-  if (glow > 0.03) {
-    const g = ctx.createRadialGradient(CRATER.x, CRATER.y, 10, CRATER.x, CRATER.y, 150);
-    g.addColorStop(0, `rgba(255,122,26,${0.34 * glow})`);
-    g.addColorStop(1, 'rgba(255,122,26,0)');
-    ctx.fillStyle = g;
-    circle(ctx, CRATER.x, CRATER.y, 150);
-    ctx.fill();
-  }
-  circle(ctx, CRATER.x, CRATER.y, CRATER.r + 7);
-  ctx.fillStyle = '#0f0a06';
-  ctx.fill();
-  circle(ctx, CRATER.x, CRATER.y, CRATER.r);
-  ctx.fillStyle = '#2c1c10';
-  ctx.fill();
-  const g = ctx.createRadialGradient(CRATER.x, CRATER.y, 2, CRATER.x, CRATER.y, CRATER.r - 8);
-  g.addColorStop(0, COL.lavaCore);
-  g.addColorStop(0.45, COL.lavaBright);
-  g.addColorStop(0.8, COL.lava);
-  g.addColorStop(1, COL.lavaDeep);
+// ------------------------------------------------------------ centrepiece --
+// The volcano and its dragon, drawn back to front: halo, tail and wing
+// behind the cone, the cone and its crater mouth, then the dragon's body
+// wrapped over the cone's front, its neck and head last.
+
+const RIM_JITTERS = [1.0, 0.85, 1.08, 0.9, 1.05, 0.86, 1.1, 0.88, 1.02, 0.83, 1.06, 0.93];
+const POOL_JITTERS = [1.0, 0.86, 1.07, 0.9, 1.04, 0.88, 1.02, 0.92];
+
+// The cone's silhouette: a broad mountain with a rocky, uneven outline.
+const CONE_PTS = [
+  { x: 410, y: 388 }, { x: 394, y: 412 }, { x: 372, y: 438 },
+  { x: 354, y: 460 }, { x: 334, y: 478 }, { x: 344, y: 487 },
+  { x: 436, y: 489 }, { x: 524, y: 487 }, { x: 592, y: 483 },
+  { x: 574, y: 458 }, { x: 556, y: 434 }, { x: 542, y: 412 },
+  { x: 524, y: 390 },
+];
+
+// Hairline lava cracks running down the cone's face.
+const CONE_CRACKS = [
+  [{ x: 438, y: 404 }, { x: 430, y: 428 }, { x: 440, y: 450 }, { x: 434, y: 470 }],
+  [{ x: 486, y: 406 }, { x: 494, y: 430 }, { x: 486, y: 454 }, { x: 492, y: 474 }],
+  [{ x: 398, y: 420 }, { x: 390, y: 442 }, { x: 396, y: 462 }],
+];
+// Two thin lava streams that spill from the rim and pool at the base.
+const CONE_STREAMS = [
+  { pts: [{ x: 452, y: 402 }, { x: 446, y: 426 }, { x: 454, y: 450 }, { x: 448, y: 472 }], pool: { x: 448, y: 480, rx: 9, ry: 4 } },
+  { pts: [{ x: 506, y: 400 }, { x: 514, y: 420 }, { x: 508, y: 440 }], pool: { x: 508, y: 448, rx: 7, ry: 3.5 } },
+];
+
+function drawCraterHalo(ctx, glow) {
+  if (glow <= 0.03) return;
+  const g = ctx.createRadialGradient(MOUTH.x, MOUTH.y, 8, MOUTH.x, MOUTH.y, 175);
+  g.addColorStop(0, `rgba(255,122,26,${0.30 * glow})`);
+  g.addColorStop(1, 'rgba(255,122,26,0)');
   ctx.fillStyle = g;
-  circle(ctx, CRATER.x, CRATER.y, CRATER.r - 9);
-  ctx.fill();
-  // Bubbling highlights.
-  ctx.fillStyle = 'rgba(255,243,176,0.8)';
-  circle(ctx, CRATER.x - 13, CRATER.y - 8, 4.5);
-  ctx.fill();
-  circle(ctx, CRATER.x + 11, CRATER.y + 10, 3.4);
+  circle(ctx, MOUTH.x, MOUTH.y, 175);
   ctx.fill();
 }
 
-function drawDragon(ctx, state, glow) {
-  const flash = state.dragonFlash > 0 ? state.dragonFlash / 0.3 : 0;
-
-  // Tail sweeping out to the left of the coil, with a spade tip.
+function drawDragonTail(ctx) {
+  // Tail sweeping out to the left, its root tucked behind the cone, ending
+  // in a spade tip.
   poly(ctx, [
-    { x: 392, y: 452 }, { x: 330, y: 472 }, { x: 282, y: 446 },
-    { x: 296, y: 416 }, { x: 348, y: 424 }, { x: 398, y: 428 },
+    { x: 402, y: 452 }, { x: 332, y: 474 }, { x: 284, y: 448 },
+    { x: 298, y: 418 }, { x: 350, y: 426 }, { x: 400, y: 430 },
   ]);
   ctx.fillStyle = COL.dragonDark;
   ctx.fill();
@@ -283,42 +368,165 @@ function drawDragon(ctx, state, glow) {
   poly(ctx, [{ x: 284, y: 446 }, { x: 252, y: 428 }, { x: 258, y: 464 }]);
   ctx.fillStyle = COL.dragon;
   ctx.fill();
+}
 
-  // Wing fanning up-left of the coil.
-  const wing = [
-    { x: 428, y: 344 }, { x: 332, y: 232 }, { x: 356, y: 298 },
-    { x: 380, y: 258 }, { x: 396, y: 320 }, { x: 412, y: 288 },
-  ];
-  poly(ctx, wing);
+function drawDragonWing(ctx) {
+  // A proper bat wing: one pointed tip at the top, a smooth leading edge,
+  // and a trailing edge that sags into three soft scallops between the
+  // finger tips. The root runs down behind the cone's shoulder.
+  const root = { x: 436, y: 362 };
+  const path = () => {
+    ctx.beginPath();
+    ctx.moveTo(430, 332);
+    ctx.quadraticCurveTo(352, 258, 348, 238); // leading edge up to the tip
+    ctx.quadraticCurveTo(356, 254, 382, 248); // first scallop sag
+    ctx.quadraticCurveTo(392, 276, 408, 268); // second finger and sag
+    ctx.quadraticCurveTo(414, 296, 426, 300); // third finger and sag
+    ctx.lineTo(442, 398); // inner edge, tucked behind the cone
+    ctx.closePath();
+  };
+  path();
   ctx.fillStyle = COL.dragonDark;
   ctx.fill();
-  ctx.lineWidth = 3;
-  ctx.strokeStyle = COL.dragon;
-  ctx.stroke();
+  // The membrane: the same shape shrunk toward the root, one tone lighter.
+  ctx.save();
+  ctx.translate(root.x, root.y);
+  ctx.scale(0.8, 0.8);
+  ctx.translate(-root.x, -root.y);
+  path();
+  ctx.fillStyle = COL.dragon;
+  ctx.globalAlpha = 0.9;
+  ctx.fill();
+  ctx.restore();
+  ctx.globalAlpha = 1;
+  // Finger struts radiating from the root.
   ctx.beginPath();
-  for (const p of [wing[1], wing[3], wing[5]]) {
-    ctx.moveTo(428, 344);
-    ctx.lineTo(p.x, p.y);
+  for (const f of [{ x: 382, y: 248 }, { x: 408, y: 268 }, { x: 426, y: 300 }]) {
+    ctx.moveTo(root.x, 352);
+    ctx.lineTo(f.x, f.y);
   }
-  ctx.lineWidth = 2;
-  ctx.strokeStyle = 'rgba(217,107,43,0.6)';
+  ctx.lineWidth = 2.5;
+  ctx.strokeStyle = 'rgba(217,107,43,0.55)';
+  ctx.stroke();
+  path();
+  ctx.lineWidth = 2.5;
+  ctx.strokeStyle = 'rgba(217,107,43,0.8)';
+  ctx.stroke();
+}
+
+function drawVolcanoCone(ctx) {
+  poly(ctx, CONE_PTS);
+  ctx.fillStyle = '#2f2013';
+  ctx.fill();
+  ctx.lineWidth = 3.5;
+  ctx.strokeStyle = '#0a0603';
+  ctx.stroke();
+  // A shadow facet down the left slope.
+  poly(ctx, [
+    { x: 410, y: 388 }, { x: 394, y: 412 }, { x: 372, y: 438 },
+    { x: 354, y: 460 }, { x: 334, y: 478 }, { x: 366, y: 484 },
+    { x: 396, y: 438 }, { x: 406, y: 404 },
+  ]);
+  ctx.fillStyle = 'rgba(0,0,0,0.22)';
+  ctx.fill();
+  // Short rock shading strokes on the right slope.
+  ctx.beginPath();
+  ctx.moveTo(528, 420);
+  ctx.lineTo(548, 448);
+  ctx.moveTo(514, 446);
+  ctx.lineTo(530, 470);
+  ctx.lineWidth = 3;
+  ctx.strokeStyle = 'rgba(0,0,0,0.25)';
   ctx.stroke();
 
-  // Coiled body: two thick arcs wrapped around the crater.
-  for (const [radius, w, col] of [[86, 24, COL.dragonDark], [86, 15, COL.dragon], [64, 20, COL.dragonDark], [64, 12, COL.dragon]]) {
-    ctx.beginPath();
-    ctx.arc(CRATER.x, CRATER.y, radius, Math.PI * 0.25, Math.PI * 1.92);
-    ctx.lineWidth = w;
-    ctx.strokeStyle = col;
+  // Lava cracks and streams over the cone's face.
+  for (const crack of CONE_CRACKS) {
+    line(ctx, crack);
+    ctx.lineWidth = 4;
+    ctx.strokeStyle = 'rgba(232,62,12,0.75)';
+    ctx.stroke();
+    line(ctx, crack);
+    ctx.lineWidth = 2;
+    ctx.strokeStyle = COL.lava;
     ctx.stroke();
   }
-  // Belly plates along the outer coil.
+  for (const s of CONE_STREAMS) {
+    line(ctx, s.pts);
+    ctx.lineCap = 'round';
+    ctx.lineWidth = 5;
+    ctx.strokeStyle = COL.lavaDeep;
+    ctx.stroke();
+    line(ctx, s.pts);
+    ctx.lineWidth = 2.6;
+    ctx.strokeStyle = COL.lava;
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.ellipse(s.pool.x, s.pool.y, s.pool.rx, s.pool.ry, 0, 0, Math.PI * 2);
+    ctx.fillStyle = COL.lava;
+    ctx.fill();
+  }
+}
+
+function drawCraterMouth(ctx) {
+  // The rocky rim: a jagged ring, never a perfect circle.
+  jaggedBlob(ctx, MOUTH.x, MOUTH.y, 57, 21, RIM_JITTERS);
+  ctx.fillStyle = '#17100b';
+  ctx.fill();
+  ctx.lineWidth = 3;
+  ctx.strokeStyle = '#0a0603';
+  ctx.stroke();
+  // The inner crater wall.
+  jaggedBlob(ctx, MOUTH.x, MOUTH.y, 48, 17, RIM_JITTERS, 0.5);
+  ctx.fillStyle = '#3a2415';
+  ctx.fill();
+  // The molten lava itself, in its own irregular pool.
+  const g = ctx.createRadialGradient(MOUTH.x - 6, MOUTH.y - 3, 2, MOUTH.x, MOUTH.y, 42);
+  g.addColorStop(0, COL.lavaCore);
+  g.addColorStop(0.45, COL.lavaBright);
+  g.addColorStop(0.78, COL.lava);
+  g.addColorStop(1, COL.lavaDeep);
+  jaggedBlob(ctx, MOUTH.x, MOUTH.y, 41, 13.5, RIM_JITTERS, 4);
+  ctx.fillStyle = g;
+  ctx.fill();
+  // A small hot heart, off-centre, and two rising bubbles.
+  jaggedBlob(ctx, MOUTH.x - 7, MOUTH.y - 1, 17, 5.5, POOL_JITTERS, 2);
+  ctx.fillStyle = 'rgba(255,243,176,0.9)';
+  ctx.fill();
+  ctx.fillStyle = 'rgba(255,243,176,0.8)';
+  circle(ctx, MOUTH.x + 15, MOUTH.y + 4, 2.6);
+  ctx.fill();
+  circle(ctx, MOUTH.x + 4, MOUTH.y - 6, 1.9);
+  ctx.fill();
+}
+
+function drawDragonBody(ctx, state, glow) {
+  const flash = state.dragonFlash > 0 ? state.dragonFlash / 0.3 : 0;
+
+  // The body wrapped over the cone's front: two thick elliptical bands,
+  // squashed flat so they hug the mountain instead of ringing a sphere.
+  // The upper band spirals up toward the neck on the right.
+  for (const band of [
+    { cy: 419, rx: 99, ry: 22, a0: 0.04, a1: 0.72, wDark: 23, wRed: 14 },
+    { cy: 452, rx: 140, ry: 31, a0: 0.06, a1: 0.94, wDark: 26, wRed: 16 },
+  ]) {
+    ctx.beginPath();
+    ctx.ellipse(MOUTH.x, band.cy, band.rx, band.ry, 0, Math.PI * band.a0, Math.PI * band.a1);
+    ctx.lineWidth = band.wDark;
+    ctx.strokeStyle = COL.dragonDark;
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.ellipse(MOUTH.x, band.cy, band.rx, band.ry, 0, Math.PI * band.a0, Math.PI * band.a1);
+    ctx.lineWidth = band.wRed;
+    ctx.strokeStyle = COL.dragon;
+    ctx.stroke();
+  }
+  // Belly plates across the main band.
   ctx.beginPath();
-  for (let a = Math.PI * 0.45; a <= Math.PI * 1.8; a += Math.PI / 7) {
-    const x1 = CRATER.x + Math.cos(a) * 79;
-    const y1 = CRATER.y + Math.sin(a) * 79;
-    const x2 = CRATER.x + Math.cos(a) * 93;
-    const y2 = CRATER.y + Math.sin(a) * 93;
+  for (let a = Math.PI * 0.24; a <= Math.PI * 0.78; a += Math.PI / 15) {
+    const x1 = MOUTH.x + Math.cos(a) * 132;
+    const y1 = 452 + Math.sin(a) * 27;
+    const x2 = MOUTH.x + Math.cos(a) * 148;
+    const y2 = 452 + Math.sin(a) * 35;
     ctx.moveTo(x1, y1);
     ctx.lineTo(x2, y2);
   }
@@ -326,27 +534,27 @@ function drawDragon(ctx, state, glow) {
   ctx.strokeStyle = COL.dragonBelly;
   ctx.stroke();
 
-  // Claws at the bottom of the coil.
+  // Claws gripping the cone's base.
   for (const cx of [424, 502]) {
     poly(ctx, [
-      { x: cx - 13, y: 470 }, { x: cx + 13, y: 470 }, { x: cx, y: 492 },
+      { x: cx - 13, y: 472 }, { x: cx + 13, y: 472 }, { x: cx, y: 496 },
     ]);
     ctx.fillStyle = COL.dragonDark;
     ctx.fill();
   }
 
-  // Neck rising to the head.
-  ctx.beginPath();
-  ctx.moveTo(516, 372);
-  ctx.quadraticCurveTo(552, 344, DRAGON_HEAD.x - 8, DRAGON_HEAD.y + 8);
-  ctx.lineWidth = 30;
+  // Shoulder and neck rising beside the crater to the head.
   ctx.lineCap = 'round';
+  ctx.beginPath();
+  ctx.moveTo(548, 418);
+  ctx.quadraticCurveTo(566, 352, DRAGON_HEAD.x - 6, DRAGON_HEAD.y + 8);
+  ctx.lineWidth = 33;
   ctx.strokeStyle = COL.dragonDark;
   ctx.stroke();
   ctx.beginPath();
-  ctx.moveTo(516, 372);
-  ctx.quadraticCurveTo(552, 344, DRAGON_HEAD.x - 8, DRAGON_HEAD.y + 8);
-  ctx.lineWidth = 19;
+  ctx.moveTo(548, 418);
+  ctx.quadraticCurveTo(566, 352, DRAGON_HEAD.x - 6, DRAGON_HEAD.y + 8);
+  ctx.lineWidth = 21;
   ctx.strokeStyle = COL.dragon;
   ctx.stroke();
 
@@ -388,7 +596,7 @@ function drawDragon(ctx, state, glow) {
   ctx.fillStyle = glow > 0.6 ? '#ffffff' : COL.lavaBright;
   ctx.fill();
   ctx.restore();
-  // The dragon's magma heart, glowing in its chest where the neck meets the coil.
+  // The dragon's magma heart, glowing in its chest at the crater's rim.
   const hg = ctx.createRadialGradient(DRAGON_CHEST.x - 3, DRAGON_CHEST.y - 4, 2, DRAGON_CHEST.x, DRAGON_CHEST.y, 15);
   hg.addColorStop(0, COL.lavaCore);
   hg.addColorStop(0.55, COL.lavaBright);
@@ -414,58 +622,86 @@ function drawDragon(ctx, state, glow) {
   if (state.eruptionT > 0) {
     const t = state.eruptionT;
     const a = Math.max(0, 1 - t / 1.1) * 0.8;
-    const g = ctx.createLinearGradient(606, 338, CRATER.x, CRATER.y);
+    const g = ctx.createLinearGradient(606, 338, MOUTH.x, MOUTH.y);
     g.addColorStop(0, `rgba(255,243,176,${a})`);
     g.addColorStop(0.5, `rgba(255,122,26,${a * 0.9})`);
     g.addColorStop(1, 'rgba(232,62,12,0)');
     poly(ctx, [
-      { x: 606, y: 330 }, { x: CRATER.x - 26, y: CRATER.y - 30 },
-      { x: CRATER.x + 10, y: CRATER.y + 26 }, { x: 604, y: 346 },
+      { x: 606, y: 330 }, { x: MOUTH.x - 33, y: MOUTH.y - 24 },
+      { x: MOUTH.x + 9, y: MOUTH.y + 22 }, { x: 604, y: 346 },
     ]);
     ctx.fillStyle = g;
     ctx.fill();
   }
 }
 
+function drawCenterpiece(ctx, state, glow) {
+  drawCraterHalo(ctx, glow);
+  drawDragonTail(ctx);
+  drawDragonWing(ctx);
+  drawVolcanoCone(ctx);
+  drawCraterMouth(ctx);
+  drawDragonBody(ctx, state, glow);
+}
+
+// -------------------------------------------------------------- bumpers --
+
 function drawBumpers(ctx, state) {
   BUMPERS.forEach((bp, i) => {
     const flash = state.bumpers[i].flash > 0 ? state.bumpers[i].flash / 0.28 : 0;
-    // Rock base.
-    circle(ctx, bp.x, bp.y, bp.r + 4);
-    ctx.fillStyle = '#0f0a06';
+    // Soft shadow under the little volcano.
+    ctx.beginPath();
+    ctx.ellipse(bp.x, bp.y + 27, 37, 7, 0, 0, Math.PI * 2);
+    ctx.fillStyle = 'rgba(0,0,0,0.35)';
     ctx.fill();
-    circle(ctx, bp.x, bp.y, bp.r);
-    ctx.fillStyle = '#33241a';
-    ctx.fill();
-    ctx.lineWidth = 3;
-    ctx.strokeStyle = '#0a0603';
-    ctx.stroke();
-    // Volcano cone.
+    // The cone: a wide base and a rocky, uneven silhouette.
     poly(ctx, [
-      { x: bp.x - 28, y: bp.y + 24 }, { x: bp.x + 28, y: bp.y + 24 },
-      { x: bp.x + 13, y: bp.y - 17 }, { x: bp.x - 13, y: bp.y - 17 },
+      { x: bp.x - 34, y: bp.y + 26 }, { x: bp.x - 18, y: bp.y + 24 },
+      { x: bp.x + 4, y: bp.y + 27 }, { x: bp.x + 34, y: bp.y + 25 },
+      { x: bp.x + 24, y: bp.y + 2 }, { x: bp.x + 14, y: bp.y - 16 },
+      { x: bp.x - 14, y: bp.y - 16 }, { x: bp.x - 24, y: bp.y },
     ]);
     ctx.fillStyle = '#4a3220';
     ctx.fill();
     ctx.lineWidth = 2.5;
     ctx.strokeStyle = '#0a0603';
     ctx.stroke();
-    // Lava cracks down the cone.
-    ctx.beginPath();
-    ctx.moveTo(bp.x - 4, bp.y - 12);
-    ctx.lineTo(bp.x - 8, bp.y + 16);
-    ctx.moveTo(bp.x + 7, bp.y - 12);
-    ctx.lineTo(bp.x + 11, bp.y + 14);
+    // A lava crack down the left slope.
+    line(ctx, [
+      { x: bp.x - 8, y: bp.y - 10 }, { x: bp.x - 12, y: bp.y + 4 }, { x: bp.x - 9, y: bp.y + 16 },
+    ]);
     ctx.lineWidth = 2.5;
     ctx.strokeStyle = COL.lava;
     ctx.stroke();
-    // The glowing pool on top.
-    ctx.beginPath();
-    ctx.ellipse(bp.x, bp.y - 18, 15, 7.5, 0, 0, Math.PI * 2);
+    // A lava drip spilling from the rim down the cone's front.
+    const drip = [
+      { x: bp.x + 4, y: bp.y - 12 }, { x: bp.x + 7, y: bp.y - 1 },
+      { x: bp.x + 3, y: bp.y + 9 }, { x: bp.x + 5, y: bp.y + 17 },
+    ];
+    line(ctx, drip);
+    ctx.lineCap = 'round';
+    ctx.lineWidth = 4;
+    ctx.strokeStyle = COL.lavaDeep;
+    ctx.stroke();
+    line(ctx, drip);
+    ctx.lineWidth = 2.2;
+    ctx.strokeStyle = COL.lava;
+    ctx.stroke();
+    circle(ctx, bp.x + 5, bp.y + 19, 2.6);
+    ctx.fillStyle = COL.lavaBright;
+    ctx.fill();
+    // The jagged crater rim, with the glowing pool inset.
+    jaggedBlob(ctx, bp.x, bp.y - 17, 15.5, 6.5, POOL_JITTERS, i * 3);
+    ctx.fillStyle = '#1c110a';
+    ctx.fill();
+    ctx.lineWidth = 2;
+    ctx.strokeStyle = '#0a0603';
+    ctx.stroke();
+    jaggedBlob(ctx, bp.x, bp.y - 17, 10, 4.2, POOL_JITTERS, i * 3 + 2);
     ctx.fillStyle = flash > 0 ? '#ffffff' : COL.lavaBright;
     ctx.fill();
     ctx.beginPath();
-    ctx.ellipse(bp.x, bp.y - 18, 8, 4, 0, 0, Math.PI * 2);
+    ctx.ellipse(bp.x - 2, bp.y - 18, 4.5, 2, 0, 0, Math.PI * 2);
     ctx.fillStyle = flash > 0 ? '#ffffff' : COL.lava;
     ctx.fill();
     if (flash > 0) {
@@ -538,7 +774,8 @@ function drawFlippers(ctx, state) {
     ctx.fillStyle = '#1a0f08';
     ctx.fill();
   }
-  label(ctx, 'DRAIN', FIELD.centreX, 772, 15, COL.ashDim);
+  // The drain label, big and bright enough to survive shrinking.
+  label(ctx, 'DRAIN', FIELD.centreX, 770, 19, COL.ash, { stroke: '#1a0b02', strokeW: 4 });
 }
 
 function drawPlunger(ctx, state) {
@@ -726,8 +963,7 @@ export function render(ctx, state) {
 
   drawTableBase(ctx, state);
   drawRamps(ctx, state);
-  drawCraterPool(ctx, clamp(glow, 0, 1));
-  drawDragon(ctx, state, clamp(glow, 0, 1));
+  drawCenterpiece(ctx, state, clamp(glow, 0, 1));
   drawStones(ctx, state);
   drawBumpers(ctx, state);
   drawSlingsAndPosts(ctx, state);
