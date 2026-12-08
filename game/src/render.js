@@ -1,974 +1,750 @@
-// Drawing only: the world's state and the current screen in, pixels out. The 1280x720
-// playfield is scaled to fit the window and centred, the margin filled with the backdrop
-// colour. The frame is drawn as a pinball cabinet: a MISSION MATRIX panel on the left, the
-// neon table in the middle, and a score, stats and controls panel on the right, all of it
-// live from the world's state. Everything is vector shapes on canvas: the space backdrop,
-// the table, the flippers, the silver ball and its light trail, the spinner, and the title
-// and game over panels. No image, font or sound is loaded from outside; the game runs
-// offline from static files.
+// KRAKATOA RISING - drawing only: world state in, pixels out.
+// Dark volcanic rock and glowing lava, thick outlines and big shapes, minimal
+// text: everything on the table must still read when the frame is shrunk to
+// a third of its size. The table fills the frame height on the left; the one
+// side panel on the right carries the score and, per scene, the title or the
+// buttons. No lists, no rules text, no fine print.
+
 import {
-  ARCH, BALLS_PER_GAME, FIELD, FLIPPER, FONT, GALAXY, PANELS, PALETTE, POINTS, RAMP,
-  SPINNER, TABLE, UI,
+  ARCH, BALL_R, BUMPERS, COL, CRATER, DRAGON_CHEST, DRAGON_HEAD, FIELD,
+  FLIPPER, PANEL, PANEL_CX, RAMPS, SCORE, SLING_LEFT, SLING_RIGHT, STONES,
+  TABLE, POSTS,
 } from './config.js';
-import { createRandom } from './random.js';
+import { ACT_CONFIRM } from './input.js';
+import { clamp, formatScore, mulberry32, randRange } from './random.js';
 
-export const SCREEN_TITLE = 'title';
-export const SCREEN_PLAY = 'play';
-export const SCREEN_PAUSED = 'paused';
-export const SCREEN_OVER = 'over';
+export const BTN_PLAY = { x: 986, y: 356, w: 240, h: 74 };
+export const BTN_AGAIN = { x: 986, y: 556, w: 240, h: 74 };
 
-const LAMP_COLORS = [PALETTE.neonBlue, PALETTE.neonPurple, PALETTE.neonOrange, PALETTE.neonYellow];
-
-function starPoints(cx, cy, outer, inner, points) {
-  const path = [];
-  for (let index = 0; index < points * 2; index += 1) {
-    const radius = index % 2 === 0 ? outer : inner;
-    const angle = (index / (points * 2)) * Math.PI * 2 - Math.PI / 2;
-    path.push({ x: cx + Math.cos(angle) * radius, y: cy + Math.sin(angle) * radius });
-  }
-  return path;
+export function buttonsFor(screen) {
+  if (screen === 'title') return [{ ...BTN_PLAY, act: ACT_CONFIRM }];
+  if (screen === 'over') return [{ ...BTN_AGAIN, act: ACT_CONFIRM }];
+  return [];
 }
 
-function bezierPoint(p0, p1, p2, p3, t) {
+// ------------------------------------------------------------- primitives --
+
+function rr(ctx, x, y, w, h, r) {
+  ctx.beginPath();
+  ctx.moveTo(x + r, y);
+  ctx.arcTo(x + w, y, x + w, y + h, r);
+  ctx.arcTo(x + w, y + h, x, y + h, r);
+  ctx.arcTo(x, y + h, x, y, r);
+  ctx.arcTo(x, y, x + w, y, r);
+  ctx.closePath();
+}
+
+function circle(ctx, x, y, r) {
+  ctx.beginPath();
+  ctx.arc(x, y, r, 0, Math.PI * 2);
+}
+
+function poly(ctx, pts) {
+  ctx.beginPath();
+  ctx.moveTo(pts[0].x, pts[0].y);
+  for (let i = 1; i < pts.length; i++) ctx.lineTo(pts[i].x, pts[i].y);
+  ctx.closePath();
+}
+
+function label(ctx, str, x, y, size, fill, opts = {}) {
+  ctx.font = `${opts.weight || 900} ${size}px "Arial Black", Arial, sans-serif`;
+  ctx.textAlign = opts.align || 'center';
+  ctx.textBaseline = 'middle';
+  if (opts.stroke) {
+    ctx.lineWidth = opts.strokeW || Math.max(3, size / 7);
+    ctx.strokeStyle = opts.stroke;
+    ctx.lineJoin = 'round';
+    ctx.strokeText(str, x, y);
+  }
+  ctx.fillStyle = fill;
+  ctx.fillText(str, x, y);
+}
+
+function lavaGradient(ctx, y0, y1) {
+  const g = ctx.createLinearGradient(0, y0, 0, y1);
+  g.addColorStop(0, COL.lavaBright);
+  g.addColorStop(0.55, COL.lava);
+  g.addColorStop(1, COL.lavaDeep);
+  return g;
+}
+
+// Static rock texture, generated once from a fixed seed.
+let rockDots = null;
+function getRockDots() {
+  if (rockDots) return rockDots;
+  const rng = mulberry32(4242);
+  rockDots = [];
+  for (let i = 0; i < 170; i++) {
+    rockDots.push({
+      x: randRange(rng, TABLE.x + 14, TABLE.x + TABLE.w - 14),
+      y: randRange(rng, TABLE.y + 14, TABLE.y + TABLE.h - 14),
+      r: randRange(rng, 1, 3.4),
+      a: randRange(rng, 0.05, 0.16),
+    });
+  }
+  return rockDots;
+}
+
+// ----------------------------------------------------------------- table --
+
+function drawTableBase(ctx, state) {
+  // Rock slab with a glowing lava rim.
+  rr(ctx, TABLE.x, TABLE.y, TABLE.w, TABLE.h, 26);
+  ctx.fillStyle = COL.rockEdge;
+  ctx.fill();
+  rr(ctx, TABLE.x + 7, TABLE.y + 7, TABLE.w - 14, TABLE.h - 14, 21);
+  ctx.fillStyle = COL.rock;
+  ctx.fill();
+  rr(ctx, TABLE.x + 7, TABLE.y + 7, TABLE.w - 14, TABLE.h - 14, 21);
+  ctx.lineWidth = 3.5;
+  ctx.strokeStyle = COL.lavaDeep;
+  ctx.stroke();
+  rr(ctx, TABLE.x + 12, TABLE.y + 12, TABLE.w - 24, TABLE.h - 24, 17);
+  ctx.lineWidth = 1.6;
+  ctx.strokeStyle = 'rgba(255,194,31,0.5)';
+  ctx.stroke();
+
+  // Rock texture speckle.
+  ctx.fillStyle = '#e8dcc4';
+  for (const d of getRockDots()) {
+    ctx.globalAlpha = d.a;
+    circle(ctx, d.x, d.y, d.r);
+    ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+
+  // Drifting embers behind everything on the table.
+  for (const e of state.embers) {
+    const flicker = 0.45 + 0.3 * Math.sin(state.time * 3 + e.sway * 3);
+    ctx.globalAlpha = flicker;
+    ctx.fillStyle = COL.lava;
+    circle(ctx, e.x, e.y, e.r);
+    ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+
+  // The top arch, drawn as a lava-lit rock rim.
+  ctx.beginPath();
+  ctx.ellipse(ARCH.cx, ARCH.cy, ARCH.rx, ARCH.ry, 0, Math.PI, Math.PI * 2);
+  ctx.lineWidth = 15;
+  ctx.strokeStyle = '#241a12';
+  ctx.stroke();
+  ctx.beginPath();
+  ctx.ellipse(ARCH.cx, ARCH.cy, ARCH.rx, ARCH.ry, 0, Math.PI, Math.PI * 2);
+  ctx.lineWidth = 3;
+  ctx.strokeStyle = 'rgba(255,122,26,0.65)';
+  ctx.stroke();
+
+  // Launch lane divider highlight.
+  ctx.beginPath();
+  ctx.moveTo(FIELD.divider, 250);
+  ctx.lineTo(FIELD.divider, 758);
+  ctx.lineWidth = 4;
+  ctx.strokeStyle = '#33241a';
+  ctx.stroke();
+  ctx.beginPath();
+  ctx.moveTo(FIELD.laneRight, 258);
+  ctx.lineTo(FIELD.laneRight, 758);
+  ctx.lineWidth = 4;
+  ctx.strokeStyle = '#33241a';
+  ctx.stroke();
+}
+
+function bezierPoint(p0, c, p1, t) {
   const u = 1 - t;
   return {
-    x: u * u * u * p0.x + 3 * u * u * t * p1.x + 3 * u * t * t * p2.x + t * t * t * p3.x,
-    y: u * u * u * p0.y + 3 * u * u * t * p1.y + 3 * u * t * t * p2.y + t * t * t * p3.y,
+    x: u * u * p0.x + 2 * u * t * c.x + t * t * p1.x,
+    y: u * u * p0.y + 2 * u * t * c.y + t * t * p1.y,
   };
 }
 
-function formatScore(value) {
-  return value.toLocaleString('en-US');
+function drawRamps(ctx, state) {
+  RAMPS.forEach((ramp, i) => {
+    const pts = [];
+    for (let k = 0; k <= 20; k++) pts.push(bezierPoint(ramp.p0, ramp.c, ramp.p1, k / 20));
+    const flash = state.rampFlash[i] > 0 ? state.rampFlash[i] / 0.7 : 0;
+    // Rock banks of the river.
+    ctx.beginPath();
+    ctx.moveTo(pts[0].x, pts[0].y);
+    for (const p of pts) ctx.lineTo(p.x, p.y);
+    ctx.lineWidth = 42;
+    ctx.lineCap = 'round';
+    ctx.strokeStyle = '#0f0a06';
+    ctx.stroke();
+    // The lava itself.
+    ctx.lineWidth = 31;
+    ctx.strokeStyle = flash > 0 ? COL.lavaBright : COL.lava;
+    ctx.stroke();
+    // Bright core.
+    ctx.lineWidth = 11;
+    ctx.strokeStyle = flash > 0 ? '#ffffff' : COL.lavaBright;
+    ctx.globalAlpha = 0.85;
+    ctx.stroke();
+    ctx.globalAlpha = 1;
+    // Chevron arrows pointing down the flow.
+    ctx.fillStyle = 'rgba(42,14,2,0.85)';
+    for (const t of [0.32, 0.55, 0.78]) {
+      const p = bezierPoint(ramp.p0, ramp.c, ramp.p1, t);
+      const q = bezierPoint(ramp.p0, ramp.c, ramp.p1, t + 0.03);
+      const ang = Math.atan2(q.y - p.y, q.x - p.x);
+      ctx.save();
+      ctx.translate(p.x, p.y);
+      ctx.rotate(ang);
+      ctx.beginPath();
+      ctx.moveTo(9, 0);
+      ctx.lineTo(-7, -8);
+      ctx.lineTo(-7, 8);
+      ctx.closePath();
+      ctx.fill();
+      ctx.restore();
+    }
+    // Entry mouth glow.
+    const pulse = 0.6 + 0.4 * Math.sin(state.time * 2.4 + i * 2);
+    ctx.globalAlpha = 0.5 * pulse + flash * 0.5;
+    circle(ctx, ramp.entry.x, ramp.entry.y, 15);
+    ctx.fillStyle = COL.lavaBright;
+    ctx.fill();
+    ctx.globalAlpha = 1;
+  });
 }
 
-export function createRenderer(canvas) {
-  const context = canvas.getContext('2d');
-  const view = { scale: 1, x: 0, y: 0 };
-  const fonts = new Map();
-
-  // The starfield is fixed at boot so the backdrop never shimmers between frames.
-  const starRandom = createRandom(1337);
-  const stars = [];
-  for (let index = 0; index < 150; index += 1) {
-    stars.push({
-      x: starRandom() * FIELD.width,
-      y: starRandom() * FIELD.height,
-      r: 0.6 + starRandom() * 1.6,
-      phase: starRandom() * Math.PI * 2,
-    });
-  }
-
-  // Asteroid dust scattered over the table's empty mid band: pure decoration, fixed at
-  // boot, and the world never collides with it.
-  const dustRandom = createRandom(4242);
-  const asteroids = [];
-  for (let index = 0; index < 26; index += 1) {
-    asteroids.push({
-      x: 415 + dustRandom() * 420,
-      y: 385 + dustRandom() * 175,
-      r: 1.5 + dustRandom() * 2.2,
-      sparkle: dustRandom() < 0.3,
-    });
-  }
-
-  function resize() {
-    const ratio = window.devicePixelRatio || 1;
-    const width = Math.round(window.innerWidth * ratio);
-    const height = Math.round(window.innerHeight * ratio);
-    canvas.width = width;
-    canvas.height = height;
-    view.scale = Math.min(width / FIELD.width, height / FIELD.height);
-    view.x = (width - FIELD.width * view.scale) / 2;
-    view.y = (height - FIELD.height * view.scale) / 2;
-  }
-
-  function font(size, weight) {
-    const key = `${weight || 'bold'} ${size}`;
-    if (!fonts.has(key)) fonts.set(key, `${weight || 'bold'} ${size}px ${FONT}`);
-    return fonts.get(key);
-  }
-
-  function text(value, x, y, size, color, align, weight) {
-    context.font = font(size, weight);
-    context.fillStyle = color;
-    context.textAlign = align || 'center';
-    context.textBaseline = 'alphabetic';
-    context.fillText(value, x, y);
-  }
-
-  function outlineText(value, x, y, size, fill, stroke, lineWidth, align) {
-    context.font = font(size, 'bold');
-    context.textAlign = align || 'center';
-    context.textBaseline = 'alphabetic';
-    context.lineJoin = 'round';
-    context.lineWidth = lineWidth;
-    context.strokeStyle = stroke;
-    context.strokeText(value, x, y);
-    context.fillStyle = fill;
-    context.fillText(value, x, y);
-  }
-
-  function roundRect(x, y, width, height, radius) {
-    context.beginPath();
-    context.moveTo(x + radius, y);
-    context.arcTo(x + width, y, x + width, y + height, radius);
-    context.arcTo(x + width, y + height, x, y + height, radius);
-    context.arcTo(x, y + height, x, y, radius);
-    context.arcTo(x, y, x + width, y, radius);
-    context.closePath();
-  }
-
-  function drawStar(cx, cy, outer, inner, fill) {
-    const path = starPoints(cx, cy, outer, inner, 5);
-    context.beginPath();
-    context.moveTo(path[0].x, path[0].y);
-    for (let index = 1; index < path.length; index += 1) context.lineTo(path[index].x, path[index].y);
-    context.closePath();
-    context.fillStyle = fill;
-    context.fill();
-  }
-
-  function drawPlanet(cx, cy, radius, base, band, ring) {
-    const gradient = context.createRadialGradient(cx - radius * 0.35, cy - radius * 0.4, radius * 0.1, cx, cy, radius);
-    gradient.addColorStop(0, band);
-    gradient.addColorStop(1, base);
-    context.beginPath();
-    context.arc(cx, cy, radius, 0, Math.PI * 2);
-    context.fillStyle = gradient;
-    context.fill();
-    context.save();
-    context.beginPath();
-    context.arc(cx, cy, radius, 0, Math.PI * 2);
-    context.clip();
-    context.fillStyle = 'rgba(255,255,255,0.18)';
-    context.fillRect(cx - radius, cy - radius * 0.25, radius * 2, radius * 0.16);
-    context.fillRect(cx - radius, cy + radius * 0.3, radius * 2, radius * 0.12);
-    context.restore();
-    if (ring) {
-      context.save();
-      context.translate(cx, cy);
-      context.rotate(-0.35);
-      context.beginPath();
-      context.ellipse(0, 0, radius * 1.7, radius * 0.42, 0, 0, Math.PI * 2);
-      context.strokeStyle = PALETTE.neonOrange;
-      context.lineWidth = 5;
-      context.stroke();
-      context.restore();
-    }
-  }
-
-  function drawSpace(state) {
-    const space = context.createLinearGradient(0, 0, 0, FIELD.height);
-    space.addColorStop(0, PALETTE.spaceDeep);
-    space.addColorStop(0.6, PALETTE.spaceMid);
-    space.addColorStop(1, PALETTE.backdrop);
-    context.fillStyle = space;
-    context.fillRect(0, 0, FIELD.width, FIELD.height);
-    // Soft nebula clouds in the two gaps between the panels and the table.
-    const nebula = (x, y, radius, color) => {
-      const glow = context.createRadialGradient(x, y, 0, x, y, radius);
-      glow.addColorStop(0, color);
-      glow.addColorStop(1, 'rgba(0,0,0,0)');
-      context.fillStyle = glow;
-      context.fillRect(x - radius, y - radius, radius * 2, radius * 2);
-    };
-    nebula(322, 360, 190, 'rgba(165,92,255,0.16)');
-    nebula(958, 330, 180, 'rgba(57,198,255,0.14)');
-    // Twinkling stars.
-    for (const star of stars) {
-      const twinkle = 0.55 + 0.45 * Math.sin(state.time * 2 + star.phase);
-      context.globalAlpha = twinkle;
-      context.fillStyle = '#ffffff';
-      context.beginPath();
-      context.arc(star.x, star.y, star.r, 0, Math.PI * 2);
-      context.fill();
-    }
-    context.globalAlpha = 1;
-    // Small worlds in the gaps: a ringed planet top left, companions on the right and low.
-    drawPlanet(322, 118, 30, '#b3541e', '#ffb347', true);
-    drawPlanet(958, 100, 20, '#9a3412', '#fdba74', false);
-    drawPlanet(322, 636, 22, '#0e7490', '#67e8f9', false);
-    drawPlanet(958, 624, 32, '#5b2d8e', '#c084fc', false);
-  }
-
-  function drawFrame(state) {
-    // Metallic purple-blue frame with lamps all the way round.
-    const frame = context.createLinearGradient(TABLE.x, TABLE.y, TABLE.x + TABLE.width, TABLE.y + TABLE.height);
-    frame.addColorStop(0, PALETTE.frameLight);
-    frame.addColorStop(0.5, PALETTE.frame);
-    frame.addColorStop(1, PALETTE.frameDark);
-    context.fillStyle = frame;
-    roundRect(TABLE.x, TABLE.y, TABLE.width, TABLE.height, 18);
-    context.fill();
-    context.fillStyle = PALETTE.tableFace;
-    roundRect(TABLE.x + TABLE.frame, TABLE.y + TABLE.frame, TABLE.width - TABLE.frame * 2, TABLE.height - TABLE.frame * 2, 12);
-    context.fill();
-    // Lamps around the frame, chasing with time.
-    const lamp = (x, y, index) => {
-      const glow = 0.55 + 0.45 * Math.sin(state.time * 4 - index * 0.9);
-      context.globalAlpha = glow;
-      context.fillStyle = LAMP_COLORS[index % LAMP_COLORS.length];
-      context.beginPath();
-      context.arc(x, y, 4.5, 0, Math.PI * 2);
-      context.fill();
-    };
-    context.globalAlpha = 1;
-    let index = 0;
-    for (let x = TABLE.x + 26; x <= TABLE.x + TABLE.width - 26; x += 30) {
-      lamp(x, TABLE.y + 7, index);
-      index += 1;
-      lamp(x, TABLE.y + TABLE.height - 7, index);
-      index += 1;
-    }
-    for (let y = TABLE.y + 34; y <= TABLE.y + TABLE.height - 34; y += 30) {
-      lamp(TABLE.x + 7, y, index);
-      index += 1;
-      lamp(TABLE.x + TABLE.width - 7, y, index);
-      index += 1;
-    }
-    context.globalAlpha = 1;
-  }
-
-  function panelShell(panel) {
-    context.fillStyle = PALETTE.darkPanel;
-    roundRect(panel.x, panel.y, panel.width, panel.height, 14);
-    context.fill();
-    context.strokeStyle = PALETTE.frame;
-    context.lineWidth = 2;
-    context.stroke();
-  }
-
-  function panelLamp(cx, cy, lit, litColor) {
-    context.beginPath();
-    context.arc(cx, cy, 9, 0, Math.PI * 2);
+function drawStones(ctx, state) {
+  STONES.forEach((s, i) => {
+    const lit = state.stones[i].lit;
+    circle(ctx, s.x, s.y, s.r + 4);
+    ctx.fillStyle = '#0f0a06';
+    ctx.fill();
+    circle(ctx, s.x, s.y, s.r);
     if (lit) {
-      context.save();
-      context.shadowColor = litColor;
-      context.shadowBlur = 12;
-      context.fillStyle = litColor;
-      context.fill();
-      context.restore();
+      const g = ctx.createRadialGradient(s.x, s.y - 5, 3, s.x, s.y, s.r);
+      g.addColorStop(0, COL.lavaCore);
+      g.addColorStop(0.5, COL.lavaBright);
+      g.addColorStop(1, COL.lavaDeep);
+      ctx.fillStyle = g;
     } else {
-      context.fillStyle = '#23265e';
-      context.fill();
-      context.strokeStyle = '#4a4480';
-      context.lineWidth = 1.5;
-      context.stroke();
+      ctx.fillStyle = '#3a2a1a';
     }
+    ctx.fill();
+    ctx.lineWidth = 3;
+    ctx.strokeStyle = lit ? COL.lavaBright : COL.magmaDim;
+    ctx.stroke();
+    label(ctx, s.letter, s.x, s.y + 1, 24, lit ? '#2a0e02' : COL.ashDim);
+  });
+  if (state.armed) {
+    label(ctx, 'ERUPTION ARMED', FIELD.centreX, 552, 21, COL.lavaBright, { stroke: '#1a0b02' });
   }
-
-  function drawLeftPanel(state) {
-    const panel = PANELS.left;
-    panelShell(panel);
-    const cx = panel.x + panel.width / 2;
-    const left = panel.x + 14;
-    text('MISSION MATRIX', cx, panel.y + 34, 17, PALETTE.neonYellow, 'center', 'bold');
-    context.strokeStyle = '#4a4480';
-    context.lineWidth = 1.5;
-    context.beginPath();
-    context.moveTo(left, panel.y + 46);
-    context.lineTo(panel.x + panel.width - 14, panel.y + 46);
-    context.stroke();
-
-    const litCount = state.galaxy.filter((letter) => letter.lit).length;
-    const rows = [
-      {
-        name: 'GALAXY ROLLOVERS',
-        status: state.jackpotLit ? 'JACKPOT LIT' : `${litCount} / 6 LETTERS LIT`,
-        active: state.jackpotLit || litCount > 0,
-        lit: state.jackpotLit,
-        lamp: PALETTE.neonYellow,
-      },
-      {
-        name: 'ORBIT RAMP',
-        status: `SHOTS ${state.stats.ramps} · ${formatScore(5000)} PTS`,
-        active: state.stats.ramps > 0,
-        lit: state.stats.ramps > 0,
-        lamp: PALETTE.neonBlue,
-      },
-      {
-        name: 'COMBO x2',
-        status: state.comboTimer > 0 ? `ACTIVE · ${Math.ceil(state.comboTimer)}s` : 'READY',
-        active: state.comboTimer > 0,
-        lit: state.comboTimer > 0,
-        lamp: PALETTE.neonOrange,
-      },
-      {
-        name: 'BALL SAVE',
-        status: state.ballSave > 0 ? `${Math.ceil(state.ballSave)}s LEFT` : 'OFF',
-        active: state.ballSave > 0,
-        lit: state.ballSave > 0,
-        lamp: PALETTE.neonYellow,
-      },
-      {
-        name: 'JACKPOT',
-        status: `${formatScore(POINTS.jackpot)} · ${state.jackpotLit ? 'ARMED' : 'DARK'}`,
-        active: state.jackpotLit,
-        lit: state.jackpotLit,
-        lamp: PALETTE.neonYellow,
-      },
-    ];
-    rows.forEach((row, rowIndex) => {
-      const rowY = panel.y + 56 + rowIndex * 88;
-      text(row.name, left, rowY + 24, 15, PALETTE.white, 'left', 'bold');
-      text(row.status, left, rowY + 48, 13, row.active ? PALETTE.neonYellow : PALETTE.muted, 'left', 'bold');
-      panelLamp(panel.x + panel.width - 26, rowY + 18, row.lit, row.lamp);
-      if (rowIndex === 0) {
-        // The six GALAXY letter lights, filling as the rollovers light.
-        for (let index = 0; index < GALAXY.letters.length; index += 1) {
-          const circleX = panel.x + 25 + index * 35;
-          const circleY = rowY + 68;
-          const lit = state.galaxy[index].lit;
-          context.beginPath();
-          context.arc(circleX, circleY, 11, 0, Math.PI * 2);
-          if (lit) {
-            context.save();
-            context.shadowColor = PALETTE.neonYellow;
-            context.shadowBlur = 10;
-            context.fillStyle = '#3a2f00';
-            context.fill();
-            context.restore();
-            context.strokeStyle = PALETTE.neonYellow;
-            context.lineWidth = 2;
-            context.stroke();
-          } else {
-            context.fillStyle = '#171a3d';
-            context.fill();
-            context.strokeStyle = '#4a4480';
-            context.lineWidth = 1.5;
-            context.stroke();
-          }
-          text(GALAXY.letters[index], circleX, circleY + 4, 11, lit ? PALETTE.neonYellow : PALETTE.muted, 'center', 'bold');
-        }
-      }
-      if (rowIndex < rows.length - 1) {
-        context.strokeStyle = 'rgba(74,68,128,0.6)';
-        context.lineWidth = 1;
-        context.beginPath();
-        context.moveTo(left, rowY + 80);
-        context.lineTo(panel.x + panel.width - 14, rowY + 80);
-        context.stroke();
-      }
-    });
-
-    // Bottom boxes: the multiplier and the ball save, big enough to read at a glance.
-    const boxY = panel.y + 516;
-    const boxes = [
-      { x: left, label: 'MULTIPLIER', value: `x${state.multiplier}`, color: state.multiplier > 1 ? PALETTE.neonOrange : PALETTE.white },
-      { x: left + 112, label: 'BALL SAVE', value: state.ballSave > 0 ? `${Math.ceil(state.ballSave)}s` : 'OFF', color: state.ballSave > 0 ? PALETTE.neonYellow : PALETTE.white },
-    ];
-    for (const box of boxes) {
-      context.fillStyle = '#171a3d';
-      roundRect(box.x, boxY, 104, 80, 10);
-      context.fill();
-      context.strokeStyle = '#4a4480';
-      context.lineWidth = 1.5;
-      context.stroke();
-      text(box.label, box.x + 52, boxY + 20, 11, PALETTE.muted, 'center', 'bold');
-      text(box.value, box.x + 52, boxY + 60, 28, box.color, 'center', 'bold');
-    }
-    text('LIGHT ALL SIX LETTERS', cx, boxY + 122, 12, PALETTE.muted, 'center', 'bold');
-    text('TO ARM THE JACKPOT', cx, boxY + 142, 12, PALETTE.muted, 'center', 'bold');
-    text('GALAXY PINBALL', cx, panel.y + panel.height - 16, 13, PALETTE.iceBlue, 'center', 'bold');
-  }
-
-  function drawRightPanel(state, best, audioOn) {
-    const panel = PANELS.right;
-    panelShell(panel);
-    const cx = panel.x + panel.width / 2;
-    const left = panel.x + 14;
-    const right = panel.x + panel.width - 14;
-
-    // Top row: which ball, the combo state and the bonus multiplier.
-    const ballNumber = Math.min(BALLS_PER_GAME - state.ballsLeft + 1, BALLS_PER_GAME);
-    const minis = [
-      { label: 'BALL', value: `${ballNumber}/${BALLS_PER_GAME}`, color: PALETTE.white },
-      { label: 'COMBO', value: state.comboLit ? 'x2' : 'OFF', color: state.comboLit ? PALETTE.neonOrange : PALETTE.white },
-      { label: 'BONUS', value: `x${state.multiplier}`, color: state.multiplier > 1 ? PALETTE.neonYellow : PALETTE.white },
-    ];
-    minis.forEach((mini, index) => {
-      const boxX = left + index * 76;
-      context.fillStyle = '#171a3d';
-      roundRect(boxX, panel.y + 14, 70, 48, 8);
-      context.fill();
-      context.strokeStyle = '#4a4480';
-      context.lineWidth = 1.5;
-      context.stroke();
-      text(mini.label, boxX + 35, panel.y + 30, 10, PALETTE.muted, 'center', 'bold');
-      text(mini.value, boxX + 35, panel.y + 54, 17, mini.color, 'center', 'bold');
-    });
-
-    // The score itself, the biggest digits on the cabinet.
-    text('SCORE', cx, panel.y + 92, 12, PALETTE.muted, 'center', 'bold');
-    text(formatScore(state.score), cx, panel.y + 134, 38, PALETTE.neonYellow, 'center', 'bold');
-
-    // The event banner: the most recent big event, in words.
-    context.fillStyle = '#1a1030';
-    roundRect(left, panel.y + 150, panel.width - 28, 48, 8);
-    context.fill();
-    context.strokeStyle = PALETTE.neonOrange;
-    context.lineWidth = 2;
-    context.stroke();
-    text(state.lastEvent, cx, panel.y + 180, 14, PALETTE.neonYellow, 'center', 'bold');
-
-    // The running totals.
-    const stats = [
-      { label: 'HIGH SCORE', value: formatScore(Math.max(best, state.score)) },
-      { label: 'JACKPOT VALUE', value: formatScore(POINTS.jackpot) },
-      { label: 'RAMPS CLEARED', value: String(state.stats.ramps) },
-      { label: 'BUMPER HITS', value: String(state.stats.bumperHits) },
-      { label: 'SPINNER TICKS', value: String(state.stats.spinnerTicks) },
-    ];
-    stats.forEach((stat, index) => {
-      const rowY = panel.y + 232 + index * 31;
-      text(stat.label, left, rowY, 13, PALETTE.muted, 'left', 'bold');
-      text(stat.value, right, rowY, 16, PALETTE.white, 'right', 'bold');
-    });
-    context.strokeStyle = 'rgba(74,68,128,0.6)';
-    context.lineWidth = 1;
-    context.beginPath();
-    context.moveTo(left, panel.y + 378);
-    context.lineTo(right, panel.y + 378);
-    context.stroke();
-
-    // The cabinet controls, as printed on the machine.
-    text('CABINET CONTROLS', left, panel.y + 408, 15, PALETTE.neonYellow, 'left', 'bold');
-    const controls = [
-      { key: 'ARROWS / Z /', action: 'Flippers' },
-      { key: 'HOLD SPACE', action: 'Launch' },
-      { key: 'P', action: 'Pause' },
-      { key: 'M', action: 'Mute' },
-      { key: 'N', action: 'New Game' },
-    ];
-    controls.forEach((control, index) => {
-      const rowY = panel.y + 436 + index * 27;
-      text(control.key, left, rowY, 13, PALETTE.white, 'left', 'bold');
-      text(control.action, right, rowY, 13, PALETTE.muted, 'right', 'normal');
-    });
-
-    // The two cabinet buttons (the input hit-tests these same rectangles).
-    const buttons = [
-      { rect: UI.audioButton, label: audioOn ? 'AUDIO: ON' : 'AUDIO: OFF', color: PALETTE.neonBlue },
-      { rect: UI.newGameButton, label: 'NEW GAME', color: PALETTE.neonOrange },
-    ];
-    for (const button of buttons) {
-      context.fillStyle = '#171a3d';
-      roundRect(button.rect.x, button.rect.y, button.rect.width, button.rect.height, 10);
-      context.fill();
-      context.strokeStyle = button.color;
-      context.lineWidth = 2;
-      context.stroke();
-      text(button.label, button.rect.x + button.rect.width / 2, button.rect.y + 28, 13, PALETTE.white, 'center', 'bold');
-    }
-  }
-
-  function drawPanels(state, best, audioOn) {
-    drawLeftPanel(state);
-    drawRightPanel(state, best, audioOn);
-  }
-
-  function drawSign(x, y, width, height, label, lit, litColor, dimColor, time) {
-    if (lit) {
-      context.save();
-      context.shadowColor = litColor;
-      context.shadowBlur = 14 + 6 * Math.sin(time * 6);
-      context.fillStyle = litColor;
-      roundRect(x, y, width, height, 8);
-      context.fill();
-      context.restore();
-    }
-    context.fillStyle = lit ? '#1a1030' : PALETTE.darkPanel;
-    roundRect(x + 2, y + 2, width - 4, height - 4, 6);
-    context.fill();
-    context.strokeStyle = lit ? litColor : dimColor;
-    context.lineWidth = 2;
-    context.stroke();
-    text(label, x + width / 2, y + height / 2 + 7, 17, lit ? litColor : dimColor, 'center', 'bold');
-  }
-
-  /** The table's rails: the arch, the walls, the outlane dividers, the inlane guides and the
-   * deflector rails, so the ball's boundaries read as part of the table. */
-  function drawRails() {
-    context.strokeStyle = 'rgba(124,130,232,0.85)';
-    context.lineWidth = 3;
-    context.lineCap = 'round';
-    context.beginPath();
-    context.ellipse(ARCH.cx, ARCH.cy, ARCH.rx, ARCH.ry, 0, Math.PI, Math.PI * 2);
-    context.stroke();
-    const rails = [
-      [394, 195, 394, 660],
-      [852, 195, 852, 560],
-      [888, 195, 888, 660],
-      [470, 520, 470, 600],
-      [776, 520, 776, 600],
-      [470, 600, 536, 638],
-      [776, 600, 710, 638],
-      [394, 300, 460, 380],
-      [852, 300, 786, 380],
-    ];
-    context.beginPath();
-    for (const rail of rails) {
-      context.moveTo(rail[0], rail[1]);
-      context.lineTo(rail[2], rail[3]);
-    }
-    context.stroke();
-  }
-
-  function drawSpinner(state) {
-    const spinner = state.spinner;
-    if (spinner.speed > 0.5) {
-      context.save();
-      context.shadowColor = PALETTE.neonBlue;
-      context.shadowBlur = 16;
-      context.fillStyle = 'rgba(57,198,255,0.35)';
-      context.beginPath();
-      context.arc(SPINNER.x, SPINNER.y, SPINNER.radius + 4, 0, Math.PI * 2);
-      context.fill();
-      context.restore();
-    }
-    context.beginPath();
-    context.arc(SPINNER.x, SPINNER.y, SPINNER.radius, 0, Math.PI * 2);
-    context.fillStyle = PALETTE.darkPanel;
-    context.fill();
-    context.strokeStyle = PALETTE.neonBlue;
-    context.lineWidth = 2.5;
-    context.stroke();
-    // Three spokes, turning with the disc.
-    context.strokeStyle = PALETTE.iceBlue;
-    context.lineWidth = 3;
-    context.lineCap = 'round';
-    context.beginPath();
-    for (let spoke = 0; spoke < 3; spoke += 1) {
-      const angle = spinner.angle + (spoke * Math.PI * 2) / 3;
-      context.moveTo(SPINNER.x, SPINNER.y);
-      context.lineTo(SPINNER.x + Math.cos(angle) * (SPINNER.radius - 3), SPINNER.y + Math.sin(angle) * (SPINNER.radius - 3));
-    }
-    context.stroke();
-    context.beginPath();
-    context.arc(SPINNER.x, SPINNER.y, 3, 0, Math.PI * 2);
-    context.fillStyle = PALETTE.neonYellow;
-    context.fill();
-  }
-
-  function drawFeatures(state) {
-    const laneDivider = TABLE.laneDivider;
-    const laneRight = TABLE.laneRight;
-    // Asteroid dust over the mid table: decoration only, drawn under everything else here.
-    for (const rock of asteroids) {
-      context.globalAlpha = 0.5;
-      if (rock.sparkle) {
-        drawStar(rock.x, rock.y, 4.5, 1.8, PALETTE.iceBlue);
-      } else {
-        context.beginPath();
-        context.arc(rock.x, rock.y, rock.r, 0, Math.PI * 2);
-        context.fillStyle = '#8d94c8';
-        context.fill();
-      }
-    }
-    context.globalAlpha = 1;
-    // Launch lane: faint rails and the LAUNCH label with its yellow arrow.
-    context.strokeStyle = 'rgba(57,198,255,0.35)';
-    context.lineWidth = 2;
-    context.beginPath();
-    context.moveTo(laneDivider + 4, 70);
-    context.lineTo(laneDivider + 4, 650);
-    context.moveTo(laneRight - 4, 70);
-    context.lineTo(laneRight - 4, 650);
-    context.stroke();
-    context.save();
-    context.translate(870, 330);
-    context.rotate(-Math.PI / 2);
-    text('LAUNCH', 0, 0, 15, PALETTE.neonYellow, 'center', 'bold');
-    context.restore();
-    context.fillStyle = PALETTE.neonYellow;
-    context.beginPath();
-    context.moveTo(870, 232);
-    context.lineTo(860, 250);
-    context.lineTo(880, 250);
-    context.closePath();
-    context.fill();
-    // Orbit arc along the top right, with blue arrows inside it.
-    context.strokeStyle = 'rgba(57,198,255,0.30)';
-    context.lineWidth = 16;
-    context.beginPath();
-    context.moveTo(700, 72);
-    context.quadraticCurveTo(800, 84, 862, 150);
-    context.stroke();
-    const orbitPoints = [
-      { x: 730, y: 72, angle: 0.35 },
-      { x: 800, y: 104, angle: 0.8 },
-      { x: 842, y: 148, angle: 1.2 },
-    ];
-    for (const point of orbitPoints) {
-      const pulse = 0.6 + 0.4 * Math.sin(state.time * 5 - point.x / 60);
-      context.save();
-      context.translate(point.x, point.y);
-      context.rotate(point.angle);
-      context.globalAlpha = pulse;
-      context.fillStyle = PALETTE.neonBlue;
-      context.beginPath();
-      context.moveTo(10, 0);
-      context.lineTo(-7, -7);
-      context.lineTo(-7, 7);
-      context.closePath();
-      context.fill();
-      context.restore();
-    }
-    context.globalAlpha = 1;
-    // The spinner rides in the orbit lane near the top of the arch.
-    drawSpinner(state);
-    // JACKPOT sign, top centre under the orbit arch.
-    drawSign(623 - 90, 68, 180, 26, 'JACKPOT', state.jackpotLit, PALETTE.neonYellow, '#5c548f', state.time);
-    // Ramp: a translucent blue band curving up the left side, with arrows along it.
-    const rampPath = RAMP.path;
-    context.strokeStyle = 'rgba(77,184,255,0.35)';
-    context.lineWidth = 26;
-    context.beginPath();
-    context.moveTo(rampPath.p0.x, rampPath.p0.y);
-    context.bezierCurveTo(rampPath.p1.x, rampPath.p1.y, rampPath.p2.x, rampPath.p2.y, rampPath.p3.x, rampPath.p3.y);
-    context.stroke();
-    context.strokeStyle = 'rgba(57,198,255,0.75)';
-    context.lineWidth = 2;
-    context.beginPath();
-    context.moveTo(rampPath.p0.x, rampPath.p0.y);
-    context.bezierCurveTo(rampPath.p1.x, rampPath.p1.y, rampPath.p2.x, rampPath.p2.y, rampPath.p3.x, rampPath.p3.y);
-    context.stroke();
-    for (let step = 0; step < 4; step += 1) {
-      const t = 0.18 + step * 0.2;
-      const point = bezierPoint(rampPath.p0, rampPath.p1, rampPath.p2, rampPath.p3, t);
-      const ahead = bezierPoint(rampPath.p0, rampPath.p1, rampPath.p2, rampPath.p3, Math.min(1, t + 0.03));
-      const angle = Math.atan2(ahead.y - point.y, ahead.x - point.x);
-      const pulse = 0.6 + 0.4 * Math.sin(state.time * 5 - step);
-      context.save();
-      context.translate(point.x, point.y);
-      context.rotate(angle);
-      context.globalAlpha = pulse;
-      context.fillStyle = PALETTE.neonBlue;
-      context.beginPath();
-      context.moveTo(9, 0);
-      context.lineTo(-6, -6);
-      context.lineTo(-6, 6);
-      context.closePath();
-      context.fill();
-      context.restore();
-    }
-    context.globalAlpha = 1;
-    // Pop bumpers: orange-red caps with a yellow star, glowing while they flash.
-    for (const bumper of state.bumpers) {
-      if (bumper.flash > 0) {
-        context.save();
-        context.shadowColor = PALETTE.neonOrange;
-        context.shadowBlur = 24;
-        context.fillStyle = PALETTE.neonOrange;
-        context.beginPath();
-        context.arc(bumper.x, bumper.y, 30, 0, Math.PI * 2);
-        context.fill();
-        context.restore();
-      }
-      const cap = context.createRadialGradient(bumper.x - 8, bumper.y - 10, 4, bumper.x, bumper.y, 26);
-      cap.addColorStop(0, '#ff9a4d');
-      cap.addColorStop(0.6, PALETTE.bumper);
-      cap.addColorStop(1, PALETTE.bumperDark);
-      context.beginPath();
-      context.arc(bumper.x, bumper.y, 26, 0, Math.PI * 2);
-      context.fillStyle = cap;
-      context.fill();
-      context.strokeStyle = '#ffd9b0';
-      context.lineWidth = 2;
-      context.stroke();
-      drawStar(bumper.x, bumper.y, 12, 5, PALETTE.neonYellow);
-    }
-    // Static posts.
-    for (const post of [{ x: 470, y: 250 }, { x: 776, y: 250 }]) {
-      context.beginPath();
-      context.arc(post.x, post.y, 8, 0, Math.PI * 2);
-      context.fillStyle = PALETTE.neonPurple;
-      context.fill();
-      context.strokeStyle = '#e9d5ff';
-      context.lineWidth = 2;
-      context.stroke();
-    }
-    // GALAXY rollover: yellow stars over six letter tiles that light one by one.
-    for (let index = 0; index < GALAXY.letters.length; index += 1) {
-      const x = GALAXY.starX[index];
-      const letter = state.galaxy[index];
-      if (letter.lit) {
-        context.save();
-        context.shadowColor = PALETTE.neonYellow;
-        context.shadowBlur = 14;
-        drawStar(x, GALAXY.starY, 13, 5.5, PALETTE.neonYellow);
-        context.restore();
-      } else {
-        drawStar(x, GALAXY.starY, 11, 4.5, '#8a7a2e');
-      }
-      context.fillStyle = letter.lit ? '#3a2f00' : PALETTE.darkPanel;
-      roundRect(x - GALAXY.tileWidth / 2, GALAXY.tileY, GALAXY.tileWidth, GALAXY.tileHeight, 5);
-      context.fill();
-      context.strokeStyle = letter.lit ? PALETTE.neonYellow : '#4a4480';
-      context.lineWidth = 2;
-      context.stroke();
-      text(GALAXY.letters[index], x, GALAXY.tileY + 18, 16, letter.lit ? PALETTE.neonYellow : PALETTE.muted, 'center', 'bold');
-    }
-    // COMBO x2 target on the right: it truly lights while the multiplier is active.
-    {
-      const lit = state.comboLit;
-      const cx = 812;
-      const cy = 350;
-      if (lit) {
-        context.save();
-        context.shadowColor = PALETTE.neonOrange;
-        context.shadowBlur = 20;
-        context.fillStyle = PALETTE.neonOrange;
-        context.beginPath();
-        context.arc(cx, cy, 30, 0, Math.PI * 2);
-        context.fill();
-        context.restore();
-      }
-      context.fillStyle = lit ? '#2a1500' : PALETTE.darkPanel;
-      roundRect(cx - 34, cy - 34, 68, 68, 10);
-      context.fill();
-      context.strokeStyle = lit ? PALETTE.neonOrange : '#4a4480';
-      context.lineWidth = 2;
-      context.stroke();
-      text('COMBO', cx, cy - 6, 12, lit ? PALETTE.neonOrange : PALETTE.muted, 'center', 'bold');
-      text('x2', cx, cy + 20, 22, lit ? PALETTE.neonYellow : PALETTE.muted, 'center', 'bold');
-    }
-    // Slingshots: triangles over the flippers, flashing when they kick.
-    for (const sling of state.slings) {
-      const [a, b, c] = sling.points;
-      context.beginPath();
-      context.moveTo(a.x, a.y);
-      context.lineTo(b.x, b.y);
-      context.lineTo(c.x, c.y);
-      context.closePath();
-      context.fillStyle = sling.flash > 0 ? PALETTE.neonYellow : '#2c2f6b';
-      context.fill();
-      context.strokeStyle = sling.flash > 0 ? PALETTE.neonYellow : PALETTE.neonPurple;
-      context.lineWidth = 2;
-      context.stroke();
-    }
-    // Small colourful guide triangles in the lower middle of the table.
-    const guides = [
-      { x: 560, y: 470, color: PALETTE.neonBlue },
-      { x: 623, y: 492, color: PALETTE.neonYellow },
-      { x: 686, y: 470, color: PALETTE.neonOrange },
-    ];
-    for (const guide of guides) {
-      context.fillStyle = guide.color;
-      context.beginPath();
-      context.moveTo(guide.x, guide.y + 12);
-      context.lineTo(guide.x - 10, guide.y - 8);
-      context.lineTo(guide.x + 10, guide.y - 8);
-      context.closePath();
-      context.fill();
-    }
-    // DRAIN label in the middle of the bottom gap.
-    text('DRAIN', 623, 700, 11, '#b04040', 'center', 'bold');
-  }
-
-  function drawPlunger(state) {
-    const charge = state.plungerCharge;
-    // Spring coil under the ball.
-    context.strokeStyle = '#c9cede';
-    context.lineWidth = 3;
-    context.beginPath();
-    let springY = 672;
-    context.moveTo(862, springY);
-    for (let coil = 0; coil < 3; coil += 1) {
-      context.lineTo(878, springY + 4);
-      context.lineTo(862, springY + 8);
-      springY += 8;
-    }
-    context.stroke();
-    // Red knob, pressed down as the charge grows.
-    const knobY = 700 - charge * 8;
-    const knob = context.createRadialGradient(866, knobY - 4, 2, 870, knobY, 13);
-    knob.addColorStop(0, '#ff8a80');
-    knob.addColorStop(1, '#c62828');
-    context.beginPath();
-    context.arc(870, knobY, 12, 0, Math.PI * 2);
-    context.fillStyle = knob;
-    context.fill();
-    // Charge meter beside the lane.
-    if (charge > 0) {
-      context.fillStyle = 'rgba(255,255,255,0.15)';
-      context.fillRect(896 - 14, 560, 8, 100);
-      const meter = context.createLinearGradient(0, 660, 0, 560);
-      meter.addColorStop(0, PALETTE.neonYellow);
-      meter.addColorStop(1, PALETTE.neonOrange);
-      context.fillStyle = meter;
-      context.fillRect(896 - 14, 660 - charge * 100, 8, charge * 100);
-    }
-  }
-
-  function drawFlippers(state) {
-    for (const side of ['left', 'right']) {
-      const flipper = state.flippers[side];
-      const pivot = side === 'left' ? FLIPPER.leftPivot : FLIPPER.rightPivot;
-      const tip = {
-        x: pivot.x + FLIPPER.length * Math.cos(flipper.angle),
-        y: pivot.y + FLIPPER.length * Math.sin(flipper.angle),
-      };
-      context.lineCap = 'round';
-      context.strokeStyle = PALETTE.flipper;
-      context.lineWidth = 17;
-      context.beginPath();
-      context.moveTo(pivot.x, pivot.y);
-      context.lineTo(tip.x, tip.y);
-      context.stroke();
-      context.strokeStyle = PALETTE.flipperTop;
-      context.lineWidth = 7;
-      context.beginPath();
-      context.moveTo(pivot.x + (tip.x - pivot.x) * 0.15, pivot.y + (tip.y - pivot.y) * 0.15 - 3);
-      context.lineTo(tip.x - (tip.x - pivot.x) * 0.08, tip.y - (tip.y - pivot.y) * 0.08 - 3);
-      context.stroke();
-      context.beginPath();
-      context.arc(pivot.x, pivot.y, 9, 0, Math.PI * 2);
-      context.fillStyle = '#7f1d1d';
-      context.fill();
-    }
-  }
-
-  function drawBall(state) {
-    // The light trail, only while the ball moves fast.
-    for (let index = 0; index < state.trail.length; index += 1) {
-      const point = state.trail[index];
-      const alpha = (index / state.trail.length) * 0.5;
-      context.globalAlpha = alpha;
-      context.fillStyle = '#9fd8ff';
-      context.beginPath();
-      context.arc(point.x, point.y, 7 * (index / state.trail.length) + 2, 0, Math.PI * 2);
-      context.fill();
-    }
-    context.globalAlpha = 1;
-    const ball = state.ball;
-    const shine = context.createRadialGradient(ball.x - 3, ball.y - 4, 1, ball.x, ball.y, ball.radius);
-    shine.addColorStop(0, '#ffffff');
-    shine.addColorStop(0.55, PALETTE.ball);
-    shine.addColorStop(1, PALETTE.ballDark);
-    context.beginPath();
-    context.arc(ball.x, ball.y, ball.radius, 0, Math.PI * 2);
-    context.fillStyle = shine;
-    context.fill();
-    context.strokeStyle = 'rgba(255,255,255,0.6)';
-    context.lineWidth = 1;
-    context.stroke();
-  }
-
-  function drawPopups(state) {
-    for (const popup of state.popups) {
-      const age = 0.9 - popup.life;
-      context.globalAlpha = Math.max(0, popup.life / 0.9);
-      text(popup.text, popup.x, popup.y - age * 30, 17, PALETTE.neonYellow, 'center', 'bold');
-    }
-    context.globalAlpha = 1;
-    if (state.ballSave > 0 && state.phase === 'playing') {
-      const blink = Math.floor(state.time * 4) % 2 === 0;
-      if (blink) text('BALL SAVE', 623, 440, 18, PALETTE.neonYellow, 'center', 'bold');
-    }
-    if (state.bigFlash > 0) {
-      context.fillStyle = `rgba(255,210,63,${(state.bigFlash / 0.5) * 0.22})`;
-      roundRect(TABLE.x + TABLE.frame, TABLE.y + TABLE.frame, TABLE.width - TABLE.frame * 2, TABLE.height - TABLE.frame * 2, 12);
-      context.fill();
-    }
-  }
-
-  function drawButton(x, y, width, height, label) {
-    const gradient = context.createLinearGradient(x, y, x, y + height);
-    gradient.addColorStop(0, '#ff7a1a');
-    gradient.addColorStop(1, '#e63900');
-    context.fillStyle = gradient;
-    roundRect(x, y, width, height, 12);
-    context.fill();
-    context.strokeStyle = PALETTE.neonYellow;
-    context.lineWidth = 3;
-    context.stroke();
-    text(label, x + width / 2, y + height / 2 + 11, 26, PALETTE.neonYellow, 'center', 'bold');
-  }
-
-  function drawTitle(state, best) {
-    context.fillStyle = 'rgba(8,10,32,0.88)';
-    roundRect(292, 60, 696, 572, 20);
-    context.fill();
-    context.strokeStyle = PALETTE.neonPurple;
-    context.lineWidth = 3;
-    context.stroke();
-    // A small ringed planet floats above the title; its ring decorates the planet only
-    // and stays well clear of every line of text below it.
-    drawPlanet(640, 122, 40, '#7c2d12', '#fdba74', true);
-    // Two-line title: ice-blue GALAXY, yellow-to-orange PINBALL, both thickly outlined.
-    outlineText('GALAXY', 640, 254, 94, PALETTE.iceBlue, '#0b2a4a', 12, 'center');
-    const pinballFill = context.createLinearGradient(420, 300, 860, 300);
-    pinballFill.addColorStop(0, PALETTE.neonYellow);
-    pinballFill.addColorStop(1, PALETTE.neonOrange);
-    context.font = font(94, 'bold');
-    context.textAlign = 'center';
-    context.textBaseline = 'alphabetic';
-    context.lineJoin = 'round';
-    context.lineWidth = 12;
-    context.strokeStyle = '#4a1e00';
-    context.strokeText('PINBALL', 640, 352);
-    context.fillStyle = pinballFill;
-    context.fillText('PINBALL', 640, 352);
-    text('A SPACE PINBALL ADVENTURE', 640, 388, 19, PALETTE.muted, 'center', 'bold');
-    drawButton(565, 424, 150, 56, 'PLAY');
-    text('Light all six GALAXY letters to arm the JACKPOT.', 640, 528, 17, PALETTE.text, 'center', 'normal');
-    text('Ride the ramp for 5,000. Hit COMBO x2 to double your score.', 640, 554, 17, PALETTE.text, 'center', 'normal');
-    text('Flippers: Arrow keys or Z and /  -  Launch: hold Space', 640, 580, 17, PALETTE.text, 'center', 'normal');
-    text(`HIGH SCORE  ${formatScore(Math.max(best, state.score))}`, 640, 616, 18, PALETTE.neonYellow, 'center', 'bold');
-  }
-
-  function drawGameOver(state, best) {
-    context.fillStyle = 'rgba(8,10,32,0.88)';
-    roundRect(340, 150, 600, 410, 20);
-    context.fill();
-    context.strokeStyle = PALETTE.neonOrange;
-    context.lineWidth = 3;
-    context.stroke();
-    outlineText('GAME OVER', 640, 248, 64, PALETTE.neonOrange, '#4a1e00', 10, 'center');
-    text('FINAL SCORE', 640, 310, 18, PALETTE.muted, 'center', 'bold');
-    text(formatScore(state.score), 640, 372, 56, PALETTE.neonYellow, 'center', 'bold');
-    text(`HIGH SCORE  ${formatScore(Math.max(best, state.score))}`, 640, 414, 20, PALETTE.text, 'center', 'bold');
-    drawButton(540, 446, 200, 56, 'PLAY AGAIN');
-  }
-
-  function drawPaused() {
-    context.fillStyle = 'rgba(8,10,32,0.85)';
-    roundRect(440, 280, 400, 160, 20);
-    context.fill();
-    context.strokeStyle = PALETTE.neonPurple;
-    context.lineWidth = 3;
-    context.stroke();
-    text('PAUSED', 640, 350, 44, PALETTE.text, 'center', 'bold');
-    text('Press P to resume', 640, 396, 18, PALETTE.muted, 'center', 'normal');
-  }
-
-  /** Paint one frame: the space backdrop, the cabinet panels, the table, then a panel for
-   * the screen. `options.audioOn` drives the AUDIO button's label. */
-  function draw(state, screen, best, options) {
-    const audioOn = !options || options.audioOn !== false;
-    context.setTransform(1, 0, 0, 1, 0, 0);
-    context.fillStyle = PALETTE.backdrop;
-    context.fillRect(0, 0, canvas.width, canvas.height);
-    context.setTransform(view.scale, 0, 0, view.scale, view.x, view.y);
-    drawSpace(state);
-    drawPanels(state, best, audioOn);
-    drawFrame(state);
-    drawRails();
-    drawFeatures(state);
-    drawPlunger(state);
-    drawFlippers(state);
-    if (state.phase !== 'over') drawBall(state);
-    if (screen === SCREEN_TITLE) {
-      drawTitle(state, best);
-      return;
-    }
-    drawPopups(state);
-    if (screen === SCREEN_PAUSED) drawPaused();
-    else if (screen === SCREEN_OVER) drawGameOver(state, best);
-  }
-
-  resize();
-  window.addEventListener('resize', resize);
-  return { draw };
 }
+
+function drawCraterPool(ctx, glow) {
+  // Outer glow when the dragon's charge runs high.
+  if (glow > 0.03) {
+    const g = ctx.createRadialGradient(CRATER.x, CRATER.y, 10, CRATER.x, CRATER.y, 150);
+    g.addColorStop(0, `rgba(255,122,26,${0.34 * glow})`);
+    g.addColorStop(1, 'rgba(255,122,26,0)');
+    ctx.fillStyle = g;
+    circle(ctx, CRATER.x, CRATER.y, 150);
+    ctx.fill();
+  }
+  circle(ctx, CRATER.x, CRATER.y, CRATER.r + 7);
+  ctx.fillStyle = '#0f0a06';
+  ctx.fill();
+  circle(ctx, CRATER.x, CRATER.y, CRATER.r);
+  ctx.fillStyle = '#2c1c10';
+  ctx.fill();
+  const g = ctx.createRadialGradient(CRATER.x, CRATER.y, 2, CRATER.x, CRATER.y, CRATER.r - 8);
+  g.addColorStop(0, COL.lavaCore);
+  g.addColorStop(0.45, COL.lavaBright);
+  g.addColorStop(0.8, COL.lava);
+  g.addColorStop(1, COL.lavaDeep);
+  ctx.fillStyle = g;
+  circle(ctx, CRATER.x, CRATER.y, CRATER.r - 9);
+  ctx.fill();
+  // Bubbling highlights.
+  ctx.fillStyle = 'rgba(255,243,176,0.8)';
+  circle(ctx, CRATER.x - 13, CRATER.y - 8, 4.5);
+  ctx.fill();
+  circle(ctx, CRATER.x + 11, CRATER.y + 10, 3.4);
+  ctx.fill();
+}
+
+function drawDragon(ctx, state, glow) {
+  const flash = state.dragonFlash > 0 ? state.dragonFlash / 0.3 : 0;
+
+  // Tail sweeping out to the left of the coil, with a spade tip.
+  poly(ctx, [
+    { x: 392, y: 452 }, { x: 330, y: 472 }, { x: 282, y: 446 },
+    { x: 296, y: 416 }, { x: 348, y: 424 }, { x: 398, y: 428 },
+  ]);
+  ctx.fillStyle = COL.dragonDark;
+  ctx.fill();
+  ctx.lineWidth = 3;
+  ctx.strokeStyle = COL.dragonBelly;
+  ctx.stroke();
+  poly(ctx, [{ x: 284, y: 446 }, { x: 252, y: 428 }, { x: 258, y: 464 }]);
+  ctx.fillStyle = COL.dragon;
+  ctx.fill();
+
+  // Wing fanning up-left of the coil.
+  const wing = [
+    { x: 428, y: 344 }, { x: 332, y: 232 }, { x: 356, y: 298 },
+    { x: 380, y: 258 }, { x: 396, y: 320 }, { x: 412, y: 288 },
+  ];
+  poly(ctx, wing);
+  ctx.fillStyle = COL.dragonDark;
+  ctx.fill();
+  ctx.lineWidth = 3;
+  ctx.strokeStyle = COL.dragon;
+  ctx.stroke();
+  ctx.beginPath();
+  for (const p of [wing[1], wing[3], wing[5]]) {
+    ctx.moveTo(428, 344);
+    ctx.lineTo(p.x, p.y);
+  }
+  ctx.lineWidth = 2;
+  ctx.strokeStyle = 'rgba(217,107,43,0.6)';
+  ctx.stroke();
+
+  // Coiled body: two thick arcs wrapped around the crater.
+  for (const [radius, w, col] of [[86, 24, COL.dragonDark], [86, 15, COL.dragon], [64, 20, COL.dragonDark], [64, 12, COL.dragon]]) {
+    ctx.beginPath();
+    ctx.arc(CRATER.x, CRATER.y, radius, Math.PI * 0.25, Math.PI * 1.92);
+    ctx.lineWidth = w;
+    ctx.strokeStyle = col;
+    ctx.stroke();
+  }
+  // Belly plates along the outer coil.
+  ctx.beginPath();
+  for (let a = Math.PI * 0.45; a <= Math.PI * 1.8; a += Math.PI / 7) {
+    const x1 = CRATER.x + Math.cos(a) * 79;
+    const y1 = CRATER.y + Math.sin(a) * 79;
+    const x2 = CRATER.x + Math.cos(a) * 93;
+    const y2 = CRATER.y + Math.sin(a) * 93;
+    ctx.moveTo(x1, y1);
+    ctx.lineTo(x2, y2);
+  }
+  ctx.lineWidth = 3;
+  ctx.strokeStyle = COL.dragonBelly;
+  ctx.stroke();
+
+  // Claws at the bottom of the coil.
+  for (const cx of [424, 502]) {
+    poly(ctx, [
+      { x: cx - 13, y: 470 }, { x: cx + 13, y: 470 }, { x: cx, y: 492 },
+    ]);
+    ctx.fillStyle = COL.dragonDark;
+    ctx.fill();
+  }
+
+  // Neck rising to the head.
+  ctx.beginPath();
+  ctx.moveTo(516, 372);
+  ctx.quadraticCurveTo(552, 344, DRAGON_HEAD.x - 8, DRAGON_HEAD.y + 8);
+  ctx.lineWidth = 30;
+  ctx.lineCap = 'round';
+  ctx.strokeStyle = COL.dragonDark;
+  ctx.stroke();
+  ctx.beginPath();
+  ctx.moveTo(516, 372);
+  ctx.quadraticCurveTo(552, 344, DRAGON_HEAD.x - 8, DRAGON_HEAD.y + 8);
+  ctx.lineWidth = 19;
+  ctx.strokeStyle = COL.dragon;
+  ctx.stroke();
+
+  // Head: a bold polygon skull facing right, horns swept back.
+  poly(ctx, [
+    { x: 556, y: 298 }, { x: 588, y: 288 }, { x: 614, y: 306 },
+    { x: 620, y: 320 }, { x: 600, y: 330 }, { x: 607, y: 343 },
+    { x: 578, y: 345 }, { x: 555, y: 331 }, { x: 547, y: 312 },
+  ]);
+  ctx.fillStyle = COL.dragon;
+  ctx.fill();
+  ctx.lineWidth = 3.5;
+  ctx.strokeStyle = '#2a0808';
+  ctx.stroke();
+  poly(ctx, [{ x: 562, y: 295 }, { x: 538, y: 266 }, { x: 574, y: 283 }]);
+  ctx.fillStyle = COL.ash;
+  ctx.fill();
+  poly(ctx, [{ x: 586, y: 289 }, { x: 580, y: 260 }, { x: 600, y: 281 }]);
+  ctx.fillStyle = COL.ash;
+  ctx.fill();
+  // Jaw line and teeth.
+  ctx.beginPath();
+  ctx.moveTo(566, 332);
+  ctx.lineTo(604, 338);
+  ctx.lineWidth = 3;
+  ctx.strokeStyle = '#2a0808';
+  ctx.stroke();
+  ctx.fillStyle = COL.ash;
+  for (const tx of [578, 590, 601]) {
+    poly(ctx, [{ x: tx, y: 336 }, { x: tx + 6, y: 336 }, { x: tx + 3, y: 345 }]);
+    ctx.fill();
+  }
+  // The eye: always ember-lit, blazing as the charge builds.
+  const eyeR = 4.5 + 2.5 * glow;
+  ctx.save();
+  ctx.shadowColor = COL.lava;
+  ctx.shadowBlur = 6 + 20 * glow;
+  circle(ctx, 590, 307, eyeR);
+  ctx.fillStyle = glow > 0.6 ? '#ffffff' : COL.lavaBright;
+  ctx.fill();
+  ctx.restore();
+  // The dragon's magma heart, glowing in its chest where the neck meets the coil.
+  const hg = ctx.createRadialGradient(DRAGON_CHEST.x - 3, DRAGON_CHEST.y - 4, 2, DRAGON_CHEST.x, DRAGON_CHEST.y, 15);
+  hg.addColorStop(0, COL.lavaCore);
+  hg.addColorStop(0.55, COL.lavaBright);
+  hg.addColorStop(1, COL.lavaDeep);
+  circle(ctx, DRAGON_CHEST.x, DRAGON_CHEST.y, 13);
+  ctx.fillStyle = hg;
+  ctx.fill();
+  ctx.lineWidth = 2.5;
+  ctx.strokeStyle = '#2a0808';
+  ctx.stroke();
+
+  if (flash > 0) {
+    ctx.globalAlpha = flash * 0.55;
+    circle(ctx, DRAGON_HEAD.x, DRAGON_HEAD.y, DRAGON_HEAD.r + 6);
+    ctx.fillStyle = '#ffffff';
+    ctx.fill();
+    circle(ctx, DRAGON_CHEST.x, DRAGON_CHEST.y, DRAGON_CHEST.r + 5);
+    ctx.fill();
+    ctx.globalAlpha = 1;
+  }
+
+  // Fire breath during an eruption: a cone of flame from jaw to crater.
+  if (state.eruptionT > 0) {
+    const t = state.eruptionT;
+    const a = Math.max(0, 1 - t / 1.1) * 0.8;
+    const g = ctx.createLinearGradient(606, 338, CRATER.x, CRATER.y);
+    g.addColorStop(0, `rgba(255,243,176,${a})`);
+    g.addColorStop(0.5, `rgba(255,122,26,${a * 0.9})`);
+    g.addColorStop(1, 'rgba(232,62,12,0)');
+    poly(ctx, [
+      { x: 606, y: 330 }, { x: CRATER.x - 26, y: CRATER.y - 30 },
+      { x: CRATER.x + 10, y: CRATER.y + 26 }, { x: 604, y: 346 },
+    ]);
+    ctx.fillStyle = g;
+    ctx.fill();
+  }
+}
+
+function drawBumpers(ctx, state) {
+  BUMPERS.forEach((bp, i) => {
+    const flash = state.bumpers[i].flash > 0 ? state.bumpers[i].flash / 0.28 : 0;
+    // Rock base.
+    circle(ctx, bp.x, bp.y, bp.r + 4);
+    ctx.fillStyle = '#0f0a06';
+    ctx.fill();
+    circle(ctx, bp.x, bp.y, bp.r);
+    ctx.fillStyle = '#33241a';
+    ctx.fill();
+    ctx.lineWidth = 3;
+    ctx.strokeStyle = '#0a0603';
+    ctx.stroke();
+    // Volcano cone.
+    poly(ctx, [
+      { x: bp.x - 28, y: bp.y + 24 }, { x: bp.x + 28, y: bp.y + 24 },
+      { x: bp.x + 13, y: bp.y - 17 }, { x: bp.x - 13, y: bp.y - 17 },
+    ]);
+    ctx.fillStyle = '#4a3220';
+    ctx.fill();
+    ctx.lineWidth = 2.5;
+    ctx.strokeStyle = '#0a0603';
+    ctx.stroke();
+    // Lava cracks down the cone.
+    ctx.beginPath();
+    ctx.moveTo(bp.x - 4, bp.y - 12);
+    ctx.lineTo(bp.x - 8, bp.y + 16);
+    ctx.moveTo(bp.x + 7, bp.y - 12);
+    ctx.lineTo(bp.x + 11, bp.y + 14);
+    ctx.lineWidth = 2.5;
+    ctx.strokeStyle = COL.lava;
+    ctx.stroke();
+    // The glowing pool on top.
+    ctx.beginPath();
+    ctx.ellipse(bp.x, bp.y - 18, 15, 7.5, 0, 0, Math.PI * 2);
+    ctx.fillStyle = flash > 0 ? '#ffffff' : COL.lavaBright;
+    ctx.fill();
+    ctx.beginPath();
+    ctx.ellipse(bp.x, bp.y - 18, 8, 4, 0, 0, Math.PI * 2);
+    ctx.fillStyle = flash > 0 ? '#ffffff' : COL.lava;
+    ctx.fill();
+    if (flash > 0) {
+      ctx.globalAlpha = flash * 0.75;
+      circle(ctx, bp.x, bp.y, bp.r);
+      ctx.fillStyle = COL.lavaCore;
+      ctx.fill();
+      ctx.globalAlpha = 1;
+      ctx.beginPath();
+      ctx.arc(bp.x, bp.y, bp.r + 6 + (1 - flash) * 24, 0, Math.PI * 2);
+      ctx.lineWidth = 5;
+      ctx.strokeStyle = `rgba(255,194,31,${flash})`;
+      ctx.stroke();
+    }
+  });
+}
+
+function drawSlingsAndPosts(ctx, state) {
+  const slings = [SLING_LEFT, SLING_RIGHT];
+  slings.forEach((tri, i) => {
+    const flash = state.slingFlash[i] > 0 ? state.slingFlash[i] / 0.2 : 0;
+    poly(ctx, tri);
+    ctx.fillStyle = flash > 0 ? COL.lava : '#3a2a1a';
+    ctx.fill();
+    ctx.lineWidth = 4;
+    ctx.strokeStyle = '#0a0603';
+    ctx.stroke();
+    poly(ctx, tri);
+    ctx.lineWidth = 2;
+    ctx.strokeStyle = 'rgba(255,122,26,0.55)';
+    ctx.stroke();
+  });
+  for (const p of POSTS) {
+    circle(ctx, p.x, p.y, p.r + 3);
+    ctx.fillStyle = '#0f0a06';
+    ctx.fill();
+    circle(ctx, p.x, p.y, p.r);
+    ctx.fillStyle = '#4a3220';
+    ctx.fill();
+    circle(ctx, p.x, p.y - 2, 3.5);
+    ctx.fillStyle = COL.lava;
+    ctx.fill();
+  }
+}
+
+function drawFlippers(ctx, state) {
+  for (const f of state.flippers) {
+    const tipX = f.pivot.x + Math.cos(f.angle) * FLIPPER.len;
+    const tipY = f.pivot.y + Math.sin(f.angle) * FLIPPER.len;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(f.pivot.x, f.pivot.y);
+    ctx.lineTo(tipX, tipY);
+    ctx.lineWidth = FLIPPER.r * 2 + 7;
+    ctx.strokeStyle = '#0a0603';
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.moveTo(f.pivot.x, f.pivot.y);
+    ctx.lineTo(tipX, tipY);
+    ctx.lineWidth = FLIPPER.r * 2;
+    ctx.strokeStyle = lavaGradient(ctx, f.pivot.y - 14, f.pivot.y + 14);
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.moveTo(f.pivot.x, f.pivot.y - 4);
+    ctx.lineTo(tipX, tipY - 4);
+    ctx.lineWidth = 5;
+    ctx.strokeStyle = 'rgba(255,243,176,0.75)';
+    ctx.stroke();
+    circle(ctx, f.pivot.x, f.pivot.y, 7);
+    ctx.fillStyle = '#1a0f08';
+    ctx.fill();
+  }
+  label(ctx, 'DRAIN', FIELD.centreX, 772, 15, COL.ashDim);
+}
+
+function drawPlunger(ctx, state) {
+  const charge = state.screen === 'play' && state.ball.mode === 'lane' ? state.plungerCharge : 0;
+  const top = 744 + charge * 12;
+  // Spring coils under the ball.
+  ctx.beginPath();
+  const coils = 5;
+  for (let i = 0; i <= coils * 2; i++) {
+    const y = top + ((764 - top) / (coils * 2)) * i;
+    const x = 894 + (i % 2 === 0 ? -9 : 9);
+    if (i === 0) ctx.moveTo(894, top);
+    else ctx.lineTo(x, y);
+  }
+  ctx.lineWidth = 4;
+  ctx.strokeStyle = COL.ashDim;
+  ctx.stroke();
+  // Plunger plate the ball rests on.
+  rr(ctx, 878, top - 6, 32, 7, 3);
+  ctx.fillStyle = COL.lavaDeep;
+  ctx.fill();
+}
+
+function drawBall(ctx, state) {
+  const b = state.ball;
+  // Fire trail: tapering flame circles along the ball's recent path.
+  const trailCols = ['#e83e0c', '#ff7a1a', '#ffc21f'];
+  b.trail.forEach((p, i) => {
+    const f = 1 - i / (b.trail.length + 1);
+    ctx.globalAlpha = 0.55 * f;
+    ctx.fillStyle = trailCols[Math.min(2, Math.floor(i / 3))];
+    circle(ctx, p.x, p.y, BALL_R * (0.35 + 0.6 * f));
+    ctx.fill();
+  });
+  ctx.globalAlpha = 1;
+  // The molten ball itself.
+  const g = ctx.createRadialGradient(b.x - 4, b.y - 5, 2, b.x, b.y, BALL_R + 1);
+  g.addColorStop(0, '#ffffff');
+  g.addColorStop(0.35, COL.lavaCore);
+  g.addColorStop(0.7, COL.lava);
+  g.addColorStop(1, '#a32a04');
+  circle(ctx, b.x, b.y, BALL_R);
+  ctx.fillStyle = g;
+  ctx.fill();
+  ctx.lineWidth = 2;
+  ctx.strokeStyle = '#2a0e02';
+  ctx.stroke();
+}
+
+function drawParticles(ctx, state) {
+  for (const p of state.particles) {
+    const f = 1 - p.life / p.ttl;
+    ctx.globalAlpha = f;
+    ctx.fillStyle = p.colour;
+    circle(ctx, p.x, p.y, p.r * (0.5 + 0.5 * f));
+    ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+}
+
+function drawTableText(ctx, state) {
+  if (state.screen !== 'play') return;
+  // Flash announcements take the announcement slot; otherwise a live combo
+  // multiplier shows there, big, clear of flippers and the dragon.
+  if (state.flash) {
+    const f = state.flash;
+    const env = Math.min(1, f.t / 0.08, (f.ttl - f.t) / 0.25);
+    ctx.globalAlpha = clamp(env, 0, 1);
+    label(ctx, f.text, FIELD.centreX, 628, 46, COL.lavaBright, { stroke: '#1a0b02', strokeW: 9 });
+    ctx.globalAlpha = 1;
+  } else if (state.multiplier >= 2) {
+    const a = clamp(state.comboTimer / 1.2, 0.25, 1);
+    ctx.globalAlpha = a;
+    label(ctx, `COMBO x${state.multiplier}`, FIELD.centreX, 628, 46, COL.lavaBright, { stroke: '#1a0b02', strokeW: 9 });
+    ctx.globalAlpha = 1;
+  }
+  if (state.saveTimer > 0 && state.ball.mode === 'play') {
+    label(ctx, 'BALL SAVE', FIELD.centreX, 120, 22, COL.lavaCore, { stroke: '#1a0b02', strokeW: 6 });
+  }
+}
+
+// ----------------------------------------------------------------- panel --
+
+function drawPanelBase(ctx) {
+  rr(ctx, PANEL.x, PANEL.y, PANEL.w, PANEL.h, 22);
+  ctx.fillStyle = COL.rockPanel;
+  ctx.fill();
+  ctx.lineWidth = 3;
+  ctx.strokeStyle = COL.magmaDim;
+  ctx.stroke();
+}
+
+function drawButton(ctx, rect, text, size) {
+  rr(ctx, rect.x, rect.y, rect.w, rect.h, 16);
+  ctx.fillStyle = lavaGradient(ctx, rect.y, rect.y + rect.h);
+  ctx.fill();
+  ctx.lineWidth = 4;
+  ctx.strokeStyle = '#2a0e02';
+  ctx.stroke();
+  label(ctx, text, rect.x + rect.w / 2, rect.y + rect.h / 2 + 2, size, '#2a0e02');
+}
+
+function drawScoreBlock(ctx, state, y) {
+  label(ctx, 'SCORE', PANEL_CX, y, 21, COL.ashDim);
+  label(ctx, formatScore(state.score), PANEL_CX, y + 58, 66, COL.gold, { stroke: '#1a0b02', strokeW: 8 });
+}
+
+function drawHighScore(ctx, state, y, size) {
+  label(ctx, 'HIGH SCORE', PANEL_CX, y, 19, COL.ashDim);
+  label(ctx, formatScore(state.highScore), PANEL_CX, y + 40, size || 38, COL.ash);
+}
+
+function drawPanel(ctx, state) {
+  drawPanelBase(ctx);
+  if (state.screen === 'title') {
+    label(ctx, 'KRAKATOA', PANEL_CX, 108, 42, COL.ash, { stroke: '#0a0603', strokeW: 7 });
+    const g = lavaGradient(ctx, 130, 205);
+    label(ctx, 'RISING', PANEL_CX, 168, 60, g, { stroke: '#0a0603', strokeW: 8 });
+    ctx.beginPath();
+    ctx.moveTo(PANEL.x + 34, 224);
+    ctx.lineTo(PANEL.x + PANEL.w - 34, 224);
+    ctx.lineWidth = 3;
+    ctx.strokeStyle = COL.lavaDeep;
+    ctx.stroke();
+    drawScoreBlock(ctx, state, 262);
+    drawButton(ctx, BTN_PLAY, 'PLAY', 36);
+    drawHighScore(ctx, state, 500, 40);
+    label(ctx, 'HOLD SPACE TO LAUNCH', PANEL_CX, 668, 16, COL.ashDim, { weight: 700 });
+    label(ctx, 'ARROWS TO FLIP', PANEL_CX, 696, 16, COL.ashDim, { weight: 700 });
+    return;
+  }
+  if (state.screen === 'over') {
+    label(ctx, 'GAME OVER', PANEL_CX, 96, 38, COL.ash, { stroke: '#0a0603', strokeW: 7 });
+    label(ctx, 'FINAL SCORE', PANEL_CX, 168, 20, COL.ashDim);
+    label(ctx, formatScore(state.score), PANEL_CX, 228, 70, COL.gold, { stroke: '#1a0b02', strokeW: 8 });
+    if (state.newRecord) {
+      rr(ctx, PANEL.x + 22, 292, PANEL.w - 44, 54, 12);
+      ctx.fillStyle = lavaGradient(ctx, 292, 346);
+      ctx.fill();
+      ctx.lineWidth = 3;
+      ctx.strokeStyle = '#2a0e02';
+      ctx.stroke();
+      label(ctx, 'NEW HIGH SCORE', PANEL_CX, 320, 25, '#2a0e02');
+    }
+    drawHighScore(ctx, state, 396, 40);
+    label(ctx, `BALL ${state.ballNum} / 3`, PANEL_CX, 500, 24, COL.ashDim);
+    drawButton(ctx, BTN_AGAIN, 'PLAY AGAIN', 31);
+    return;
+  }
+  // In play.
+  drawScoreBlock(ctx, state, 78);
+  if (state.multiplier >= 2) {
+    label(ctx, `COMBO x${state.multiplier}`, PANEL_CX, 226, 30, COL.lavaBright, { stroke: '#1a0b02', strokeW: 6 });
+  }
+  drawHighScore(ctx, state, 300, 38);
+  label(ctx, `BALL ${state.ballNum} / 3`, PANEL_CX, 428, 30, COL.ash);
+  // Dragon charge pips: five stones that fill as the dragon heats up.
+  for (let i = 0; i < 5; i++) {
+    const x = PANEL_CX + (i - 2) * 40;
+    circle(ctx, x, 486, 11);
+    ctx.fillStyle = i < state.charge ? COL.lava : '#3a2a1a';
+    ctx.fill();
+    ctx.lineWidth = 2.5;
+    ctx.strokeStyle = i < state.charge ? COL.lavaBright : COL.magmaDim;
+    ctx.stroke();
+  }
+  if (state.armed) {
+    rr(ctx, PANEL.x + 22, 540, PANEL.w - 44, 50, 12);
+    ctx.fillStyle = lavaGradient(ctx, 540, 590);
+    ctx.fill();
+    label(ctx, 'ERUPTION ARMED', PANEL_CX, 566, 23, '#2a0e02');
+  } else if (state.saveTimer > 0 && state.ball.mode === 'play') {
+    label(ctx, 'BALL SAVE ACTIVE', PANEL_CX, 566, 20, COL.lavaCore);
+  }
+  label(ctx, 'KRAKATOA RISING', PANEL_CX, 724, 17, COL.ashDim, { weight: 700 });
+}
+
+// ------------------------------------------------------------------ main --
+
+export function render(ctx, state) {
+  ctx.fillStyle = COL.bg;
+  ctx.fillRect(0, 0, 1280, 800);
+
+  const glow = clamp(state.charge / 5, 0, 1) * 0.85 + (state.armed ? 0.15 : 0) + state.craterFlash * 0.4;
+
+  drawTableBase(ctx, state);
+  drawRamps(ctx, state);
+  drawCraterPool(ctx, clamp(glow, 0, 1));
+  drawDragon(ctx, state, clamp(glow, 0, 1));
+  drawStones(ctx, state);
+  drawBumpers(ctx, state);
+  drawSlingsAndPosts(ctx, state);
+  drawPlunger(ctx, state);
+  drawFlippers(ctx, state);
+  drawBall(ctx, state);
+  drawParticles(ctx, state);
+  drawTableText(ctx, state);
+  drawPanel(ctx, state);
+
+  if (state.paused) {
+    ctx.fillStyle = 'rgba(9,5,3,0.55)';
+    rr(ctx, TABLE.x, TABLE.y, TABLE.w, TABLE.h, 26);
+    ctx.fill();
+    label(ctx, 'PAUSED', FIELD.centreX, 400, 56, COL.ash, { stroke: '#0a0603', strokeW: 9 });
+  }
+}
+
+// Referenced for the score table in the dossier outline.
+export const TABLE_SCORE_VALUES = SCORE;

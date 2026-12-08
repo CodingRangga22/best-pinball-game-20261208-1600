@@ -1,253 +1,170 @@
-// Boot and the one loop: input is read every frame, the world advances in fixed 1/60 s steps
-// (several in a slow frame, none in a fast one), and the renderer paints what is there. The
-// game moves between four screens: title, play, paused and game over. Sounds are synthesised
-// with WebAudio, so the game needs no audio files. The M key (or the AUDIO button) mutes and
-// unmutes; the N key (or the NEW GAME button) starts a fresh game from any screen.
-//
-// ?seed=N fixes the random pattern. ?shot=start|play|end (with &seed=N) stages that scene
-// instead of running the loop, paints it twice and sets window.__shotReady for a screenshot.
-import { BEST_KEY, BALLS_PER_GAME, STEP } from './config.js';
-import { createRandom } from './random.js';
-import {
-  createWorld,
-  EVENT_BIG,
-  EVENT_BUMPER,
-  EVENT_COMBO,
-  EVENT_DRAIN,
-  EVENT_FLIP,
-  EVENT_JACKPOT,
-  EVENT_LAUNCH,
-  EVENT_ORBIT,
-  EVENT_OVER,
-  EVENT_RAMP,
-  EVENT_ROLLOVER,
-  EVENT_SAVE,
-  EVENT_SLING,
-  EVENT_SPINNER,
-} from './world.js';
-import { ACTION_CONFIRM, ACTION_MUTE, ACTION_NEW_GAME, ACTION_PAUSE, createInput } from './input.js';
-import { createRenderer, SCREEN_OVER, SCREEN_PAUSED, SCREEN_PLAY, SCREEN_TITLE } from './render.js';
-import { stageShot } from './shots.js';
+// KRAKATOA RISING - boot and the one loop.
+// Input is read every frame, the world advances in fixed physics substeps,
+// and the renderer paints what is there. Sounds are synthesised with WebAudio
+// from the event names the world queues: thocks for rock and rubber, a low
+// rumble for the dragon, a roar for the eruption. With ?shot= in the URL the
+// staged scene is rendered frozen instead, for the screenshots.
 
-/** The longest frame the loop catches up on; a longer stall (a hidden tab) is dropped, not replayed. */
-const MAX_FRAME = 0.25;
-
-const params = new URLSearchParams(window.location.search);
-const shot = params.get('shot');
-const seedParam = Number.parseInt(params.get('seed') ?? '', 10);
-const seed = Number.isInteger(seedParam) ? seedParam : Math.floor(Math.random() * 4294967296);
+import { VIEW } from './config.js';
+import { ACT_CONFIRM, ACT_MUTE, ACT_NEW_GAME, ACT_PAUSE, createInput } from './input.js';
+import { buttonsFor, render } from './render.js';
+import { parseShotQuery, stageScene } from './shots.js';
+import { STEP, createState, newGame, stepWorld } from './world.js';
 
 const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
 const status = document.getElementById('status');
-const world = createWorld(createRandom(seed));
-const renderer = createRenderer(canvas);
 
-// ---- sound: small WebAudio synth, no audio files ----
+canvas.width = VIEW.w;
+canvas.height = VIEW.h;
 
-let audioContext = null;
+function toLogical(clientX, clientY) {
+  const r = canvas.getBoundingClientRect();
+  return {
+    x: ((clientX - r.left) / r.width) * VIEW.w,
+    y: ((clientY - r.top) / r.height) * VIEW.h,
+  };
+}
+
+const input = createInput(canvas, toLogical);
+
+// ------------------------------------------------------------- audio -----
+
+let audioCtx = null;
 let muted = false;
-/** When the last spinner tick sounded, so a long pass does not buzz. */
-let lastSpinnerTick = 0;
 
-function audio() {
-  if (muted) return null;
-  if (audioContext === null) {
-    try {
-      const Context = window.AudioContext || window.webkitAudioContext;
-      audioContext = new Context();
-    } catch {
-      return null;
-    }
+function ensureAudio() {
+  if (!audioCtx) {
+    const AC = window.AudioContext || window.webkitAudioContext;
+    if (AC) audioCtx = new AC();
   }
-  if (audioContext.state === 'suspended') audioContext.resume().catch(() => {});
-  return audioContext;
+  if (audioCtx && audioCtx.state === 'suspended') audioCtx.resume();
 }
 
-/** One synthesised note: a frequency, a duration, a wave shape and an optional slide. */
-function tone(frequency, duration, type, gain, delay, slideTo) {
-  const context = audio();
-  if (context === null) return;
-  const start = context.currentTime + (delay || 0);
-  const oscillator = context.createOscillator();
-  const envelope = context.createGain();
-  oscillator.type = type;
-  oscillator.frequency.setValueAtTime(frequency, start);
-  if (slideTo) oscillator.frequency.exponentialRampToValueAtTime(slideTo, start + duration);
-  envelope.gain.setValueAtTime(0.0001, start);
-  envelope.gain.exponentialRampToValueAtTime(gain, start + 0.01);
-  envelope.gain.exponentialRampToValueAtTime(0.0001, start + duration);
-  oscillator.connect(envelope);
-  envelope.connect(context.destination);
-  oscillator.start(start);
-  oscillator.stop(start + duration + 0.05);
+function tone(freq, dur, type, gain, slideTo) {
+  if (!audioCtx || muted) return;
+  const t = audioCtx.currentTime;
+  const osc = audioCtx.createOscillator();
+  const g = audioCtx.createGain();
+  osc.type = type;
+  osc.frequency.setValueAtTime(freq, t);
+  if (slideTo) osc.frequency.exponentialRampToValueAtTime(Math.max(20, slideTo), t + dur);
+  g.gain.setValueAtTime(gain, t);
+  g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+  osc.connect(g).connect(audioCtx.destination);
+  osc.start(t);
+  osc.stop(t + dur);
 }
 
-function playSound(events) {
-  if (events & EVENT_BUMPER) {
-    tone(880, 0.07, 'sine', 0.22);
-    tone(1318, 0.09, 'sine', 0.18, 0.05);
-  }
-  if (events & EVENT_SLING) tone(220, 0.06, 'square', 0.14);
-  if (events & EVENT_ROLLOVER) tone(660, 0.09, 'sine', 0.18);
-  if (events & EVENT_RAMP) tone(300, 0.4, 'sawtooth', 0.12, 0, 980);
-  if (events & EVENT_ORBIT) tone(990, 0.12, 'sine', 0.18);
-  if (events & EVENT_SPINNER) {
-    const now = performance.now();
-    if (now - lastSpinnerTick > 90) {
-      lastSpinnerTick = now;
-      tone(1560, 0.03, 'square', 0.07);
-    }
-  }
-  if (events & EVENT_COMBO) {
-    tone(523, 0.1, 'sine', 0.2);
-    tone(659, 0.1, 'sine', 0.2, 0.08);
-    tone(784, 0.14, 'sine', 0.2, 0.16);
-  }
-  if (events & EVENT_JACKPOT) {
-    tone(784, 0.12, 'sine', 0.22);
-    tone(988, 0.12, 'sine', 0.22, 0.1);
-    tone(1175, 0.12, 'sine', 0.22, 0.2);
-    tone(1568, 0.22, 'sine', 0.22, 0.3);
-  }
-  if (events & EVENT_LAUNCH) tone(180, 0.25, 'sawtooth', 0.1, 0, 720);
-  if (events & EVENT_FLIP) tone(190, 0.04, 'triangle', 0.16);
-  if (events & EVENT_DRAIN) tone(300, 0.4, 'sine', 0.18, 0, 80);
-  if (events & EVENT_SAVE) tone(440, 0.3, 'sine', 0.18, 0, 880);
-  if (events & EVENT_BIG) tone(1568, 0.18, 'sine', 0.16, 0.05);
+function noise(dur, gain, filterFreq) {
+  if (!audioCtx || muted) return;
+  const t = audioCtx.currentTime;
+  const len = Math.floor(audioCtx.sampleRate * dur);
+  const buffer = audioCtx.createBuffer(1, len, audioCtx.sampleRate);
+  const data = buffer.getChannelData(0);
+  for (let i = 0; i < len; i++) data[i] = (Math.random() * 2 - 1) * (1 - i / len);
+  const src = audioCtx.createBufferSource();
+  src.buffer = buffer;
+  const filter = audioCtx.createBiquadFilter();
+  filter.type = 'lowpass';
+  filter.frequency.value = filterFreq;
+  const g = audioCtx.createGain();
+  g.gain.setValueAtTime(gain, t);
+  g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+  src.connect(filter).connect(g).connect(audioCtx.destination);
+  src.start(t);
 }
 
-function readBest() {
-  try {
-    return Number.parseInt(window.localStorage.getItem(BEST_KEY) ?? '0', 10) || 0;
-  } catch {
-    return 0;
+function playEvent(name) {
+  switch (name) {
+    case 'launch': noise(0.25, 0.12, 900); tone(140, 0.2, 'sawtooth', 0.05, 320); break;
+    case 'flip': tone(220, 0.05, 'square', 0.06, 140); break;
+    case 'bumper': tone(340, 0.09, 'square', 0.12, 190); noise(0.08, 0.08, 2400); break;
+    case 'sling': tone(180, 0.07, 'square', 0.1, 120); break;
+    case 'stone': tone(520, 0.12, 'triangle', 0.12, 760); break;
+    case 'dragon': tone(96, 0.35, 'sawtooth', 0.14, 55); noise(0.3, 0.1, 500); break;
+    case 'ramp': tone(280, 0.3, 'sine', 0.12, 640); break;
+    case 'armed': tone(196, 0.4, 'sawtooth', 0.1, 392); break;
+    case 'eruption': noise(0.9, 0.3, 700); tone(70, 0.9, 'sawtooth', 0.2, 34); tone(520, 0.5, 'triangle', 0.08, 880); break;
+    case 'saved': tone(440, 0.16, 'triangle', 0.12, 660); break;
+    case 'drain': tone(300, 0.3, 'sine', 0.1, 70); break;
+    default: break;
   }
 }
 
-function saveBest(value) {
-  try {
-    window.localStorage.setItem(BEST_KEY, String(value));
-  } catch {
-    // Storage can be off (private windows): the best score then lasts this visit only.
+// -------------------------------------------------------------- scenes ---
+
+const shotInfo = parseShotQuery(window.location.search);
+let state;
+let shotMode = false;
+if (shotInfo) {
+  state = stageScene(shotInfo.shot, shotInfo.seed);
+  shotMode = true;
+} else {
+  state = createState(1);
+}
+
+input.setButtons(buttonsFor(state.screen));
+
+let lastStatus = '';
+function announce() {
+  const msg = `Score ${state.score}. Ball ${state.ballNum} of 3. ` +
+    (state.screen === 'title' ? 'Press Enter or tap Play to start.' :
+      state.screen === 'over' ? 'Game over. Press Enter to play again.' : '');
+  if (msg !== lastStatus) {
+    lastStatus = msg;
+    if (status) status.textContent = msg;
   }
 }
 
-function runShot(name) {
-  const scene = stageShot(name, world);
-  // A handle for verifying the staged scene: the live world state and screen.
-  window.__galaxy = {
-    state: world.state,
-    screen: () => scene.screen,
-    best: () => scene.best,
-  };
-  let painted = 0;
-  function paint() {
-    renderer.draw(world.state, scene.screen, scene.best);
-    painted += 1;
-    if (painted < 2) requestAnimationFrame(paint);
-    else window.__shotReady = true;
+function handleActions() {
+  const acts = input.takeActions();
+  if (acts & ACT_MUTE) muted = !muted;
+  if (acts & ACT_NEW_GAME) {
+    ensureAudio();
+    newGame(state);
   }
-  requestAnimationFrame(paint);
+  if (acts & ACT_PAUSE) {
+    if (state.screen === 'play') state.paused = !state.paused;
+  }
+  if (acts & ACT_CONFIRM) {
+    ensureAudio();
+    if (state.screen === 'title' || state.screen === 'over') newGame(state);
+  }
+  input.setButtons(buttonsFor(state.screen));
 }
 
-function runGame() {
-  const input = createInput(canvas);
-  let screen = SCREEN_TITLE;
-  let best = readBest();
-  let accumulator = 0;
-  let last = performance.now();
+// ---------------------------------------------------------------- loop ---
 
-  // Screen readers (and anyone watching the page's text) hear the screen changes and each drain.
-  function announce(message) {
-    status.textContent = message;
-  }
+let last = performance.now();
+let acc = 0;
 
-  function startGame() {
-    world.reset();
-    accumulator = 0;
-    screen = SCREEN_PLAY;
-    announce(`Playing Galaxy Pinball. ${BALLS_PER_GAME} balls.`);
-  }
-
-  function endGame() {
-    screen = SCREEN_OVER;
-    if (world.state.score > best) {
-      best = world.state.score;
-      saveBest(best);
-    }
-    tone(392, 0.2, 'sine', 0.18);
-    tone(311, 0.2, 'sine', 0.18, 0.18);
-    tone(233, 0.4, 'sine', 0.18, 0.36);
-    announce(`Game over. Final score ${world.state.score}. Best ${best}.`);
-  }
-
-  function handleActions() {
-    const actions = input.takeActions();
-    if (actions & ACTION_MUTE) {
-      muted = !muted;
-      announce(muted ? 'Sound off.' : 'Sound on.');
-    }
-    if (actions & ACTION_NEW_GAME) {
-      startGame();
-      return;
-    }
-    if (actions & ACTION_CONFIRM && (screen === SCREEN_TITLE || screen === SCREEN_OVER)) startGame();
-    else if (actions & ACTION_PAUSE && screen === SCREEN_PLAY) {
-      screen = SCREEN_PAUSED;
-      announce('Paused.');
-    } else if (actions & (ACTION_PAUSE | ACTION_CONFIRM) && screen === SCREEN_PAUSED) {
-      screen = SCREEN_PLAY;
-      announce('Playing.');
-    }
-  }
-
-  function step() {
-    if (screen === SCREEN_TITLE) {
-      world.step(STEP, { left: false, right: false, plunger: false }, 'attract');
-      return;
-    }
-    const events = world.step(STEP, input.controls(), 'play');
-    playSound(events);
-    if (events & EVENT_OVER) endGame();
-    else if (events & EVENT_DRAIN) announce(`Ball lost. ${world.state.ballsLeft} balls left.`);
-    else if (events & EVENT_SAVE) announce('Ball saved.');
-    else if (events & EVENT_JACKPOT) announce('Jackpot!');
-  }
-
-  function frame(now) {
-    requestAnimationFrame(frame);
-    accumulator += Math.min((now - last) / 1000, MAX_FRAME);
-    last = now;
-    handleActions();
-    if (screen === SCREEN_TITLE || screen === SCREEN_PLAY) {
-      while (accumulator >= STEP && (screen === SCREEN_TITLE || screen === SCREEN_PLAY)) {
-        step();
-        accumulator -= STEP;
-      }
-    } else {
-      accumulator = 0;
-    }
-    renderer.draw(world.state, screen, best, { audioOn: !muted });
-  }
-
-  // Leaving the tab pauses a running game rather than letting the ball drain unseen.
-  document.addEventListener('visibilitychange', () => {
-    if (document.hidden && screen === SCREEN_PLAY) {
-      screen = SCREEN_PAUSED;
-      announce('Paused.');
-    }
-  });
-
-  // A handle for playtesting: the live world state and screen.
-  window.__galaxy = {
-    state: world.state,
-    screen: () => screen,
-    best: () => best,
-  };
-
-  announce('Galaxy Pinball. Press Space or click to start.');
+function frame(now) {
   requestAnimationFrame(frame);
+  let elapsed = (now - last) / 1000;
+  last = now;
+  if (elapsed > 0.25) elapsed = 0.25;
+
+  if (shotMode) {
+    render(ctx, state);
+    return;
+  }
+
+  handleActions();
+  if (!state.paused) {
+    acc += elapsed;
+    let guard = 0;
+    while (acc >= STEP && guard < 80) {
+      stepWorld(state, input.held, STEP);
+      acc -= STEP;
+      guard += 1;
+    }
+    if (guard >= 80) acc = 0;
+    for (const ev of state.events) playEvent(ev);
+    state.events.length = 0;
+  }
+  render(ctx, state);
+  announce();
 }
 
-if (shot) runShot(shot);
-else runGame();
+requestAnimationFrame(frame);

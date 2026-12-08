@@ -1,133 +1,115 @@
-// The screenshot scenes behind ?shot=start|play|end. The start scene runs the real rules
-// forward in attract mode (the table plays itself behind the title), then clears the
-// mission state so the cabinet panels read as a fresh machine: score zero, every mission
-// dark. The play and end scenes are composed directly onto a fresh world, because the
-// cabinet panels must show exact, coherent states: the same session at two moments, the
-// play scene mid-game on ball two with the combo lit, the end scene the finished game with
-// the final score and the totals that go with it. The same high score shows in all three.
-import { BANNER_START, STEP } from './config.js';
-import { SCREEN_OVER, SCREEN_PLAY, SCREEN_TITLE } from './render.js';
+// KRAKATOA RISING - the staged screenshot scenes behind ?shot=start|play|end.
+// Each scene is composed deterministically from the seed: the table is always
+// fully lit, and the scores and states match exactly what the panel shows.
+//
+//   start: fresh machine. Ball on the plunger, dragon calm, score 0,
+//          high score 64,000, title and PLAY in the panel.
+//   play:  mid-action. Ball with a fire trail, the top crater caught
+//          mid-explosion, right flipper raised, COMBO x3 up, two MAGMA
+//          stones lit, score 24,500 on ball 2.
+//   end:   game over. Final score 86,400 beats the 64,000 record, so the
+//          panel shows NEW HIGH SCORE and the high score becomes 86,400.
 
-/** The high score every scene shows, so the three frames read as one session. */
-export const SHOT_BEST = 96400;
+import { BALL_HOME, BUMPERS } from './config.js';
+import { burst, createState } from './world.js';
+import { mulberry32, randRange } from './random.js';
 
-const START_SECONDS = 5;
-/** How high the ball must be falling before the autopilot flips. */
-const FLIP_Y = 500;
-/** The plunger charge the autopilot launches at. */
-const LAUNCH_CHARGE = 0.95;
-
-/** The autopilot's controls for one step, from the world as it stands now. */
-function autopilot(state) {
-  const ball = state.ball;
-  const controls = { left: false, right: false, plunger: false };
-  const inLane = ball.x > 852 && ball.y > 600;
-  if (state.phase === 'ready' || (state.phase === 'playing' && inLane && Math.abs(ball.vy) < 80)) {
-    controls.plunger = state.plungerCharge < LAUNCH_CHARGE;
-    return controls;
-  }
-  if (state.phase !== 'playing' || state.ramp.active) return controls;
-  // Flip the flipper on the side the ball is falling toward, once it is low enough.
-  if (ball.vy > 0 && ball.y > FLIP_Y) {
-    if (ball.x < 623) controls.left = true;
-    else controls.right = true;
-  } else if (ball.vy > -40 && ball.y > 600) {
-    // A ball resting on a flipper gets flipped rather than left to roll off.
-    if (ball.x < 623) controls.left = true;
-    else controls.right = true;
-  }
-  return controls;
+export function parseShotQuery(search) {
+  const params = new URLSearchParams(search);
+  const shot = params.get('shot');
+  if (!shot) return null;
+  const seed = Number.parseInt(params.get('seed') || '1', 10) || 1;
+  return { shot, seed };
 }
 
-/** Wipe the mission-facing state back to a fresh machine, leaving the ball where it is. */
-function clearMissions(state) {
-  for (const letter of state.galaxy) {
-    letter.lit = false;
-    letter.inside = false;
-  }
-  state.jackpotLit = false;
-  state.comboTimer = 0;
-  state.galaxyTimer = 0;
-  state.comboLit = false;
-  state.multiplier = 1;
-  state.ballSave = 0;
-  state.bigFlash = 0;
-  state.spinner.speed = 0;
-  state.popups.length = 0;
-  state.lastEvent = BANNER_START;
+function stageStart(state) {
+  state.screen = 'title';
+  state.score = 0;
+  state.highScore = 64000;
+  state.newRecord = false;
+  state.ballNum = 1;
+  state.ball.mode = 'lane';
+  state.ball.x = BALL_HOME.x;
+  state.ball.y = BALL_HOME.y;
+  state.charge = 0;
+  state.time = 0.6;
 }
 
-/** The play scene: ball two, 19,000 on the board, one GALAXY letter lit, one ramp cleared,
- * the combo multiplier running and the ball save still up from the launch. */
-function stagePlay(world) {
-  const state = world.state;
-  state.score = 19000;
+function stagePlay(state) {
+  state.screen = 'play';
+  state.score = 24500;
+  state.highScore = 64000;
+  state.newRecord = false;
+  state.ballNum = 2;
   state.ballsLeft = 2;
-  state.phase = 'playing';
-  state.galaxy[1].lit = true;
-  state.stats.ramps = 1;
-  state.stats.bumperHits = 9;
-  state.stats.spinnerTicks = 12;
-  state.comboTimer = 8;
-  state.comboLit = true;
-  state.multiplier = 2;
-  state.ballSave = 6;
-  state.saveAvailable = false;
-  state.lastEvent = 'COMBO x2 ACTIVE';
-  state.bumpers[1].flash = 0.3;
-  state.spinner.angle = 1.1;
-  // The ball, dropping toward the right flipper with its light trail behind it, and the
-  // ramp's score popup still fading by the ramp mouth.
-  state.ball.x = 700;
-  state.ball.y = 430;
-  state.ball.vx = 140;
-  state.ball.vy = 320;
-  state.trail.length = 0;
-  state.trail.push(
-    { x: 664, y: 356 },
-    { x: 676, y: 378 },
-    { x: 688, y: 402 },
-    { x: 700, y: 430 },
-  );
-  state.popups.push({ x: 445, y: 380, text: '+5,000', life: 0.7 });
-  // The right flipper is just starting to rise for the falling ball.
-  state.flippers.right.angle = 2.95;
-  state.flippers.right.prevAngle = 2.95;
+  state.charge = 3;
+  state.armed = false;
+  state.stones[0].lit = true;
+  state.stones[1].lit = true;
+  state.comboChain = 7;
+  state.comboTimer = 4.2;
+  state.multiplier = 3;
+  state.saveTimer = 0;
+
+  // The ball, mid-table, flying up-left toward the craters, fire trail behind.
+  const b = state.ball;
+  b.mode = 'play';
+  b.x = 612;
+  b.y = 452;
+  b.vx = -300;
+  b.vy = -265;
+  b.trail = [];
+  const rng = mulberry32(777);
+  for (let i = 1; i <= 9; i++) {
+    b.trail.push({
+      x: b.x - b.vx * 0.028 * i + randRange(rng, -3, 3),
+      y: b.y - b.vy * 0.028 * i + randRange(rng, -3, 3),
+    });
+  }
+
+  // The top crater is caught mid-explosion: flash plus a burst of lava.
+  state.bumpers[1].flash = 0.24;
+  const top = BUMPERS[1];
+  state.rng = mulberry32(31337);
+  burst(state, top.x, top.y - 10, 16, 380, ['#ffc21f', '#ff7a1a', '#e83e0c', '#fff3b0']);
+  for (const p of state.particles) {
+    // Freeze the burst mid-flight at a pleasing spread.
+    p.x += p.vx * 0.16;
+    p.y += p.vy * 0.16;
+    p.life = p.ttl * 0.25;
+  }
+
+  // Right flipper raised mid-swing, left at rest.
+  state.flippers[1].pressed = true;
+  state.flippers[1].angle = Math.PI + 0.52;
+  state.flippers[0].angle = 0.55;
+  state.time = 2.3;
 }
 
-/** The end scene: the same session finished. Three balls played, 53,350 scored, four
- * GALAXY letters lit along the way, and the last big event was a ramp shot. */
-function stageEnd(world) {
-  const state = world.state;
-  state.score = 53350;
+function stageEnd(state) {
+  state.screen = 'over';
+  state.score = 86400;
+  state.highScore = 86400;
+  state.newRecord = true;
+  state.ballNum = 3;
   state.ballsLeft = 0;
-  state.phase = 'over';
-  for (let index = 0; index < 4; index += 1) state.galaxy[index].lit = true;
-  state.stats.ramps = 3;
-  state.stats.bumperHits = 27;
-  state.stats.spinnerTicks = 34;
-  state.lastEvent = 'RAMP SHOT +5,000';
-  state.spinner.angle = 2.3;
+  state.charge = 5; // the dragon still glows with the heat of the last game
+  state.armed = false;
+  state.stones[0].lit = true;
+  state.stones[1].lit = true;
+  state.comboChain = 0;
+  state.comboTimer = 0;
+  state.multiplier = 1;
+  state.ball.mode = 'lane';
+  state.ball.x = BALL_HOME.x;
+  state.ball.y = BALL_HOME.y;
+  state.time = 1.4;
 }
 
-/**
- * Set `world` to the named scene (start, play or end; any other name is start) and return
- * the screen to draw over it and the best score to show.
- */
-export function stageShot(name, world) {
-  world.reset();
-  if (name === 'play') {
-    stagePlay(world);
-    return { screen: SCREEN_PLAY, best: SHOT_BEST };
-  }
-  if (name === 'end') {
-    stageEnd(world);
-    return { screen: SCREEN_OVER, best: SHOT_BEST };
-  }
-  // The title's backdrop: the table plays itself, nothing scores.
-  for (let index = 0; index < START_SECONDS / STEP; index += 1) {
-    world.step(STEP, autopilot(world.state), 'attract');
-  }
-  clearMissions(world.state);
-  return { screen: SCREEN_TITLE, best: SHOT_BEST };
+export function stageScene(shot, seed) {
+  const state = createState(seed);
+  if (shot === 'play') stagePlay(state);
+  else if (shot === 'end') stageEnd(state);
+  else stageStart(state);
+  return state;
 }

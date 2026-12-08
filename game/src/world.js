@@ -1,612 +1,541 @@
-// The game's rules and state, with no drawing and no browser in it: the ball and its fixed
-// timestep physics, flippers, bumpers, slingshots, the GALAXY rollover, the ramp, the orbit,
-// the spinner, the COMBO target, the plunger and launch lane, outlanes and the drain, three
-// balls, score, multiplier and ball save. It also keeps the cabinet's bookkeeping: the stats
-// the side panels show (ramps cleared, bumper hits, spinner ticks) and the words of the most
-// recent big event for the event banner. step() advances one fixed step and returns what
-// happened as bit flags, so the caller can react (sound, lights) without the world knowing
-// about screens.
+// KRAKATOA RISING - the rules of the table, with no drawing and no browser in
+// it. Fixed-timestep physics: gravity, rock walls, the top arch, crater
+// bumpers, slingshots, the dragon target, MAGMA rollover stones, lava river
+// ramps, the plunger and launch lane, ball save, the combo multiplier and the
+// ERUPTION jackpot. Sound requests are queued as short event names on
+// state.events for main.js to voice.
 
 import {
-  BALL, BALLS_PER_GAME, BALL_SAVE_SECONDS, BANNER_START, BUMPER, COMBO, FLASH_SECONDS,
-  FLIPPER, GALAXY, GRAVITY, MULTIPLIER, ORBIT, PLUNGER, POINTS, POSTS, RAMP, SLINGSHOT,
-  SPINNER, TABLE, WALLS, BIG_FLASH_SECONDS,
+  ARCH, BALL_HOME, BALL_R, BALL_SAVE_SECONDS, BUMPERS, COMBO_WINDOW, CRATER,
+  DRAGON_CHARGE_MAX, DRAGON_CHEST, DRAGON_HEAD, FIELD, FLIPPER, GRAVITY,
+  HOUSE_HIGH_SCORE, MAX_SPEED, POSTS, RAMPS, RAMP_RIDE_SECONDS, SCORE,
+  SLING_KICK, SLING_LEFT, SLING_RIGHT, STONES, WALLS, BUMPER_KICK, WALL_BOUNCE,
 } from './config.js';
+import { clamp, dist, mulberry32, randRange } from './random.js';
 
-export const EVENT_BUMPER = 1;
-export const EVENT_SLING = 2;
-export const EVENT_ROLLOVER = 4;
-export const EVENT_RAMP = 8;
-export const EVENT_ORBIT = 16;
-export const EVENT_COMBO = 32;
-export const EVENT_JACKPOT = 64;
-export const EVENT_LAUNCH = 128;
-export const EVENT_DRAIN = 256;
-export const EVENT_SAVE = 512;
-export const EVENT_OVER = 1024;
-export const EVENT_BIG = 2048;
-export const EVENT_FLIP = 4096;
-export const EVENT_SPINNER = 8192;
+export const STEP = 1 / 240; // physics substep, seconds
 
-/** Physics substeps inside one fixed step, so a fast ball never tunnels through a wall. */
-const SUBSTEPS = 3;
-/** Seconds a slow ball may sit still before the world pops it free. */
-const STUCK_SECONDS = 1.0;
-/** Trail points kept for the ball's light trail. */
-const TRAIL_LENGTH = 12;
-
-function clamp(value, min, max) {
-  return value < min ? min : value > max ? max : value;
-}
-
-function formatScore(value) {
-  return value.toLocaleString('en-US');
-}
-
-function bezier(p0, p1, p2, p3, t) {
-  const u = 1 - t;
+function makeBall() {
   return {
-    x: u * u * u * p0.x + 3 * u * u * t * p1.x + 3 * u * t * t * p2.x + t * t * t * p3.x,
-    y: u * u * u * p0.y + 3 * u * u * t * p1.y + 3 * u * t * t * p2.y + t * t * t * p3.y,
+    x: BALL_HOME.x, y: BALL_HOME.y, vx: 0, vy: 0,
+    mode: 'lane', // lane | play | ramp | frozen
+    ramp: null, rampT: 0,
+    trail: [],
   };
 }
 
-/** Closest point on segment (x1,y1)-(x2,y2) to (x,y), and its parameter along the segment. */
-function closestOnSegment(x, y, x1, y1, x2, y2) {
+function makeFlipper(pivot, side) {
+  return {
+    pivot, side, // side: -1 left, +1 right
+    angle: side < 0 ? FLIPPER.rest : Math.PI - FLIPPER.rest,
+    prevAngle: 0, omega: 0, pressed: false,
+  };
+}
+
+export function createState(seed) {
+  const rng = mulberry32(seed * 7919 + 13);
+  const embers = [];
+  for (let i = 0; i < 42; i++) {
+    embers.push({
+      x: randRange(rng, FIELD.left + 6, FIELD.divider - 6),
+      y: randRange(rng, 70, 770),
+      r: randRange(rng, 1.2, 3.2),
+      speed: randRange(rng, 14, 42),
+      sway: randRange(rng, 0, Math.PI * 2),
+    });
+  }
+  return {
+    time: 0,
+    screen: 'title', // title | play | over
+    paused: false,
+    score: 0,
+    highScore: HOUSE_HIGH_SCORE,
+    newRecord: false,
+    ballNum: 1,
+    ballsLeft: 3,
+    ball: makeBall(),
+    flippers: [
+      makeFlipper(FLIPPER.leftPivot, -1),
+      makeFlipper(FLIPPER.rightPivot, 1),
+    ],
+    plungerCharge: 0,
+    charging: false,
+    saveTimer: 0,
+    comboChain: 0,
+    comboTimer: 0,
+    multiplier: 1,
+    charge: 0,          // dragon eruption charge 0..DRAGON_CHARGE_MAX
+    armed: false,       // MAGMA complete: the crater will erupt on entry
+    stones: STONES.map(() => ({ lit: false, cool: 0 })),
+    bumpers: BUMPERS.map(() => ({ flash: 0 })),
+    slingFlash: [0, 0],
+    dragonFlash: 0,
+    craterFlash: 0,
+    rampFlash: [0, 0],
+    eruptionT: 0,       // seconds since the eruption fired (for the fire burst)
+    flash: null,        // { text, t, ttl } big table-centre announcement
+    particles: [],
+    embers,
+    events: [],
+    rng,
+  };
+}
+
+export function newGame(state) {
+  state.screen = 'play';
+  state.score = 0;
+  state.newRecord = false;
+  state.ballNum = 1;
+  state.ballsLeft = 3;
+  state.charge = 0;
+  state.armed = false;
+  state.comboChain = 0;
+  state.comboTimer = 0;
+  state.multiplier = 1;
+  state.saveTimer = 0;
+  state.flash = null;
+  state.particles.length = 0;
+  for (const s of state.stones) { s.lit = false; s.cool = 0; }
+  serveBall(state);
+}
+
+function serveBall(state) {
+  state.ball = makeBall();
+  state.plungerCharge = 0;
+  state.charging = false;
+  state.saveTimer = 0;
+}
+
+export function launchBall(state, power) {
+  const b = state.ball;
+  if (b.mode !== 'lane') return;
+  b.mode = 'play';
+  b.vy = -(760 + 640 * clamp(power, 0, 1));
+  b.vx = 0;
+  state.saveTimer = BALL_SAVE_SECONDS;
+  state.events.push('launch');
+}
+
+function addScore(state, base, x, y) {
+  const pts = base * state.multiplier;
+  state.score += pts;
+  if (state.score > state.highScore) {
+    state.highScore = state.score;
+    state.newRecord = true;
+  }
+  state.comboChain += 1;
+  state.comboTimer = COMBO_WINDOW;
+  state.multiplier = state.comboChain >= 6 ? 3 : state.comboChain >= 3 ? 2 : 1;
+  return pts;
+}
+
+function setFlash(state, text, ttl) {
+  state.flash = { text, t: 0, ttl };
+}
+
+export function burst(state, x, y, count, speed, colours) {
+  for (let i = 0; i < count; i++) {
+    const a = state.rng() * Math.PI * 2;
+    const v = randRange(state.rng, speed * 0.3, speed);
+    state.particles.push({
+      x, y,
+      vx: Math.cos(a) * v, vy: Math.sin(a) * v - 60,
+      life: 0, ttl: randRange(state.rng, 0.35, 0.8),
+      r: randRange(state.rng, 2, 5.5),
+      colour: colours[Math.floor(state.rng() * colours.length)],
+    });
+  }
+}
+
+const LAVA_COLOURS = ['#ffc21f', '#ff7a1a', '#e83e0c', '#fff3b0'];
+
+// ---------------------------------------------------------------- physics --
+
+function collideSegment(b, x1, y1, x2, y2, bounce) {
   const dx = x2 - x1;
   const dy = y2 - y1;
-  const lengthSq = dx * dx + dy * dy;
-  let t = lengthSq === 0 ? 0 : ((x - x1) * dx + (y - y1) * dy) / lengthSq;
+  const len2 = dx * dx + dy * dy;
+  let t = ((b.x - x1) * dx + (b.y - y1) * dy) / len2;
   t = clamp(t, 0, 1);
-  return { x: x1 + dx * t, y: y1 + dy * t, t };
+  const cx = x1 + dx * t;
+  const cy = y1 + dy * t;
+  const d = dist(b.x, b.y, cx, cy);
+  if (d >= BALL_R || d === 0) return false;
+  const nx = (b.x - cx) / d;
+  const ny = (b.y - cy) / d;
+  b.x = cx + nx * BALL_R;
+  b.y = cy + ny * BALL_R;
+  const vn = b.vx * nx + b.vy * ny;
+  if (vn < 0) {
+    b.vx -= (1 + bounce) * vn * nx;
+    b.vy -= (1 + bounce) * vn * ny;
+  }
+  return true;
 }
 
-function pointInTriangle(px, py, a, b, c) {
-  const sign = (p1, p2, p3) => (p1.x - p3.x) * (p2.y - p3.y) - (p2.x - p3.x) * (p1.y - p3.y);
-  const d1 = sign({ x: px, y: py }, a, b);
-  const d2 = sign({ x: px, y: py }, b, c);
-  const d3 = sign({ x: px, y: py }, c, a);
-  const negative = d1 < 0 || d2 < 0 || d3 < 0;
-  const positive = d1 > 0 || d2 > 0 || d3 > 0;
-  return !(negative && positive);
+function collideCircle(b, c, bounce, minSpeed) {
+  const d = dist(b.x, b.y, c.x, c.y);
+  const minD = BALL_R + c.r;
+  if (d >= minD || d === 0) return false;
+  const nx = (b.x - c.x) / d;
+  const ny = (b.y - c.y) / d;
+  b.x = c.x + nx * minD;
+  b.y = c.y + ny * minD;
+  const vn = b.vx * nx + b.vy * ny;
+  if (vn < 0) {
+    b.vx -= (1 + bounce) * vn * nx;
+    b.vy -= (1 + bounce) * vn * ny;
+  }
+  if (minSpeed > 0) {
+    const sp = Math.hypot(b.vx, b.vy);
+    if (sp < minSpeed) {
+      b.vx = nx * minSpeed;
+      b.vy = ny * minSpeed;
+    }
+  }
+  return true;
 }
 
-export function createWorld(random) {
-  const ball = { x: 870, y: TABLE.plungerY - BALL.radius, vx: 0, vy: 0, radius: BALL.radius };
-  // The left flipper rests pointing right-down (angle +rest) and snaps up to -rest; the right
-  // flipper is its mirror, resting pointing left-down (angle PI-rest) and snapping up to PI+rest.
-  const RIGHT_REST = Math.PI - FLIPPER.restAngle;
-  const RIGHT_ACTIVE = Math.PI + FLIPPER.restAngle;
-  const flippers = {
-    left: { angle: FLIPPER.restAngle, prevAngle: FLIPPER.restAngle, pressed: false },
-    right: { angle: RIGHT_REST, prevAngle: RIGHT_REST, pressed: false },
+function archSegments() {
+  // Sampled once: the underside of the top ellipse as short wall segments.
+  if (archSegments.cache) return archSegments.cache;
+  const pts = [];
+  const N = 28;
+  for (let i = 0; i <= N; i++) {
+    const a = Math.PI - (i / N) * Math.PI;
+    pts.push({
+      x: ARCH.cx + ARCH.rx * Math.cos(a),
+      y: ARCH.cy - ARCH.ry * Math.sin(a),
+    });
+  }
+  const segs = [];
+  for (let i = 0; i < N; i++) segs.push([pts[i].x, pts[i].y, pts[i + 1].x, pts[i + 1].y]);
+  archSegments.cache = segs;
+  return segs;
+}
+
+function flipperTip(f) {
+  return {
+    x: f.pivot.x + Math.cos(f.angle) * FLIPPER.len,
+    y: f.pivot.y + Math.sin(f.angle) * FLIPPER.len,
   };
-  const bumpers = BUMPER.centres.map((c) => ({ x: c.x, y: c.y, flash: 0 }));
-  const slings = [
-    { points: SLINGSHOT.left, flash: 0, inside: false },
-    { points: SLINGSHOT.right, flash: 0, inside: false },
-  ];
-  const galaxy = GALAXY.letters.map(() => ({ lit: false, inside: false }));
-  const trail = [];
-  const popups = [];
+}
 
-  const state = {
-    ball,
-    flippers,
-    bumpers,
-    slings,
-    galaxy,
-    trail,
-    popups,
-    score: 0,
-    ballsLeft: BALLS_PER_GAME,
-    multiplier: 1,
-    comboTimer: 0,
-    galaxyTimer: 0,
-    ballSave: 0,
-    /** The ball save is one use per ball served: once spent, a relaunch gets no new save. */
-    saveAvailable: true,
-    phase: 'ready',
-    plungerCharge: 0,
-    plungerHeld: false,
-    jackpotLit: false,
-    comboLit: false,
-    bigFlash: 0,
-    orbitCooldown: 0,
-    comboCooldown: 0,
-    ramp: { active: false, t: 0 },
-    /** The spinner in the orbit lane: its drawing angle, current spin speed and how long
-     * the ball has been in its trigger zone on this pass. */
-    spinner: { angle: 0, speed: 0, contact: 0 },
-    /** The cabinet's running totals, shown in the side panels. */
-    stats: { ramps: 0, bumperHits: 0, spinnerTicks: 0 },
-    /** The words of the most recent big event, for the right panel's event banner. */
-    lastEvent: BANNER_START,
-    time: 0,
-    stuckTimer: 0,
+function updateFlipper(state, f, dt) {
+  const target = f.side < 0
+    ? (f.pressed ? FLIPPER.up : FLIPPER.rest)
+    : (f.pressed ? Math.PI - FLIPPER.up : Math.PI - FLIPPER.rest);
+  f.prevAngle = f.angle;
+  const maxStep = (Math.abs(FLIPPER.rest - FLIPPER.up) / FLIPPER.swingTime) * dt;
+  const diff = target - f.angle;
+  const step = clamp(diff, -maxStep, maxStep);
+  f.angle += step;
+  f.omega = dt > 0 ? step / dt : 0;
+}
+
+function collideFlipper(state, f) {
+  const b = state.ball;
+  const tip = flipperTip(f);
+  const dx = tip.x - f.pivot.x;
+  const dy = tip.y - f.pivot.y;
+  const len2 = dx * dx + dy * dy;
+  let t = ((b.x - f.pivot.x) * dx + (b.y - f.pivot.y) * dy) / len2;
+  t = clamp(t, 0, 1);
+  const cx = f.pivot.x + dx * t;
+  const cy = f.pivot.y + dy * t;
+  const d = dist(b.x, b.y, cx, cy);
+  const minD = BALL_R + FLIPPER.r;
+  if (d >= minD || d === 0) return;
+  const nx = (b.x - cx) / d;
+  const ny = (b.y - cy) / d;
+  b.x = cx + nx * minD;
+  b.y = cy + ny * minD;
+  const vn = b.vx * nx + b.vy * ny;
+  if (vn < 0) {
+    b.vx -= (1 + 0.35) * vn * nx;
+    b.vy -= (1 + 0.35) * vn * ny;
+  }
+  // A swinging flipper throws the ball: add the contact point's own velocity.
+  const swinging = (f.side < 0 && f.omega < -0.5) || (f.side > 0 && f.omega > 0.5);
+  if (swinging && ny < 0.4) {
+    const rx = cx - f.pivot.x;
+    const ry = cy - f.pivot.y;
+    const pvx = -f.omega * ry;
+    const pvy = f.omega * rx;
+    b.vx += pvx * 0.9;
+    b.vy += pvy * 0.9;
+    if (b.vy > -240) b.vy = -240 - Math.abs(pvy) * 0.25;
+    state.events.push('flip');
+  }
+}
+
+function bezier(p0, c, p1, t) {
+  const u = 1 - t;
+  return {
+    x: u * u * p0.x + 2 * u * t * c.x + t * t * p1.x,
+    y: u * u * p0.y + 2 * u * t * c.y + t * t * p1.y,
   };
+}
 
-  function reset() {
-    serveBall();
-    state.saveAvailable = true;
-    for (const bumper of bumpers) bumper.flash = 0;
-    for (const sling of slings) {
-      sling.flash = 0;
-      sling.inside = false;
+// ------------------------------------------------------------------ rules --
+
+function onBumper(state, i) {
+  const c = BUMPERS[i];
+  state.bumpers[i].flash = 0.28;
+  addScore(state, SCORE.bumper, c.x, c.y);
+  burst(state, c.x, c.y - c.r, 10, 320, LAVA_COLOURS);
+  state.events.push('bumper');
+}
+
+function onSling(state, which) {
+  state.slingFlash[which] = 0.2;
+  addScore(state, SCORE.sling, state.ball.x, state.ball.y);
+  state.events.push('sling');
+}
+
+function onDragon(state) {
+  state.dragonFlash = 0.3;
+  state.charge = Math.min(DRAGON_CHARGE_MAX, state.charge + 1);
+  addScore(state, SCORE.dragon, DRAGON_HEAD.x, DRAGON_HEAD.y);
+  burst(state, DRAGON_CHEST.x, DRAGON_CHEST.y, 12, 300, LAVA_COLOURS);
+  state.events.push('dragon');
+  if (state.charge >= DRAGON_CHARGE_MAX) setFlash(state, 'DRAGON ENRAGED', 0.9);
+}
+
+function onStone(state, i) {
+  const s = state.stones[i];
+  if (s.lit || s.cool > 0) return;
+  s.lit = true;
+  s.cool = 0.5;
+  addScore(state, SCORE.stone, STONES[i].x, STONES[i].y);
+  state.events.push('stone');
+  if (state.stones.every((k) => k.lit) && !state.armed) {
+    state.armed = true;
+    setFlash(state, 'ERUPTION ARMED', 1.1);
+    state.events.push('armed');
+  }
+}
+
+function onEruption(state) {
+  const b = state.ball;
+  state.armed = false;
+  state.charge = 0;
+  state.eruptionT = 0.0001;
+  state.craterFlash = 0.6;
+  state.score += SCORE.eruption; // the jackpot itself is never multiplied
+  if (state.score > state.highScore) {
+    state.highScore = state.score;
+    state.newRecord = true;
+  }
+  state.comboChain += 1;
+  state.comboTimer = COMBO_WINDOW;
+  for (const s of state.stones) { s.lit = false; s.cool = 0; }
+  burst(state, CRATER.x, CRATER.y, 46, 560, LAVA_COLOURS);
+  burst(state, DRAGON_HEAD.x, DRAGON_HEAD.y, 22, 420, LAVA_COLOURS);
+  setFlash(state, 'ERUPTION! +25,000', 1.4);
+  state.events.push('eruption');
+  // The crater throws the ball back up the table.
+  b.mode = 'play';
+  b.x = CRATER.x;
+  b.y = CRATER.y - CRATER.r - BALL_R - 2;
+  b.vx = randRange(state.rng, -90, 90);
+  b.vy = -690;
+}
+
+function onDrain(state) {
+  const b = state.ball;
+  if (state.saveTimer > 0) {
+    setFlash(state, 'BALL SAVED', 1.0);
+    state.events.push('saved');
+    serveBall(state);
+    return;
+  }
+  state.events.push('drain');
+  state.ballsLeft -= 1;
+  state.comboChain = 0;
+  state.comboTimer = 0;
+  state.multiplier = 1;
+  state.saveTimer = 0;
+  if (state.ballsLeft <= 0) {
+    state.screen = 'over';
+    b.mode = 'lane';
+    b.x = BALL_HOME.x; b.y = BALL_HOME.y; b.vx = 0; b.vy = 0;
+  } else {
+    state.ballNum += 1;
+    serveBall(state);
+  }
+}
+
+// ------------------------------------------------------------------- step --
+
+export function stepWorld(state, input, dt) {
+  state.time += dt;
+  const b = state.ball;
+
+  // Flippers follow input in every screen so staged scenes can pose them.
+  state.flippers[0].pressed = !!input.left;
+  state.flippers[1].pressed = !!input.right;
+  for (const f of state.flippers) updateFlipper(state, f, dt);
+
+  // Plunger charging while the ball waits in the lane.
+  if (state.screen === 'play' && b.mode === 'lane') {
+    if (input.plunger) {
+      state.charging = true;
+      state.plungerCharge = clamp(state.plungerCharge + dt / 0.9, 0, 1);
+    } else if (state.charging) {
+      launchBall(state, 0.25 + 0.75 * state.plungerCharge);
+      state.charging = false;
+      state.plungerCharge = 0;
     }
-    for (const letter of galaxy) {
-      letter.lit = false;
-      letter.inside = false;
+  }
+
+  // Timers and decay.
+  if (state.saveTimer > 0) state.saveTimer = Math.max(0, state.saveTimer - dt);
+  if (state.comboTimer > 0) {
+    state.comboTimer -= dt;
+    if (state.comboTimer <= 0) {
+      state.comboChain = 0;
+      state.multiplier = 1;
     }
-    trail.length = 0;
-    popups.length = 0;
-    state.score = 0;
-    state.ballsLeft = BALLS_PER_GAME;
-    state.multiplier = 1;
-    state.comboTimer = 0;
-    state.galaxyTimer = 0;
-    state.ballSave = 0;
-    state.jackpotLit = false;
-    state.comboLit = false;
-    state.bigFlash = 0;
-    state.orbitCooldown = 0;
-    state.comboCooldown = 0;
-    state.spinner.angle = 0;
-    state.spinner.speed = 0;
-    state.spinner.contact = 0;
-    state.stats.ramps = 0;
-    state.stats.bumperHits = 0;
-    state.stats.spinnerTicks = 0;
-    state.lastEvent = BANNER_START;
-    state.time = 0;
-    state.stuckTimer = 0;
+  }
+  for (const bf of state.bumpers) bf.flash = Math.max(0, bf.flash - dt);
+  state.slingFlash[0] = Math.max(0, state.slingFlash[0] - dt);
+  state.slingFlash[1] = Math.max(0, state.slingFlash[1] - dt);
+  state.dragonFlash = Math.max(0, state.dragonFlash - dt);
+  state.craterFlash = Math.max(0, state.craterFlash - dt);
+  state.rampFlash[0] = Math.max(0, state.rampFlash[0] - dt);
+  state.rampFlash[1] = Math.max(0, state.rampFlash[1] - dt);
+  for (const s of state.stones) s.cool = Math.max(0, s.cool - dt);
+  if (state.flash) {
+    state.flash.t += dt;
+    if (state.flash.t >= state.flash.ttl) state.flash = null;
+  }
+  if (state.eruptionT > 0) {
+    state.eruptionT += dt;
+    if (state.eruptionT > 1.2) state.eruptionT = 0;
   }
 
-  function addScore(base, x, y, label) {
-    const gained = base * state.multiplier;
-    state.score += gained;
-    popups.push({ x, y, text: `+${formatScore(gained)}`, life: 0.9 });
-    if (popups.length > 8) popups.shift();
-    if (gained >= 5000) state.bigFlash = BIG_FLASH_SECONDS;
-    return gained;
+  // Particles and ambient embers.
+  const ps = state.particles;
+  for (let i = ps.length - 1; i >= 0; i--) {
+    const p = ps[i];
+    p.life += dt;
+    if (p.life >= p.ttl) { ps.splice(i, 1); continue; }
+    p.vy += 300 * dt;
+    p.x += p.vx * dt;
+    p.y += p.vy * dt;
   }
-
-  function refreshMultiplier() {
-    state.multiplier = state.galaxyTimer > 0 ? 3 : state.comboTimer > 0 ? 2 : 1;
-  }
-
-  function completeGalaxy() {
-    state.jackpotLit = true;
-    state.galaxyTimer = MULTIPLIER.galaxySeconds;
-    refreshMultiplier();
-    state.lastEvent = 'JACKPOT LIT';
-    addScore(POINTS.galaxyComplete, 623, 300, 'GALAXY');
-    popups.push({ x: 623, y: 270, text: 'GALAXY COMPLETE!', life: 1.4 });
-  }
-
-  function launchBall() {
-    const charge = Math.max(0.05, state.plungerCharge);
-    ball.vy = -(PLUNGER.minLaunch + (PLUNGER.maxLaunch - PLUNGER.minLaunch) * charge);
-    ball.vx = 0;
-    state.plungerCharge = 0;
-    state.phase = 'playing';
-    state.ballSave = state.saveAvailable ? BALL_SAVE_SECONDS : 0;
-    return EVENT_LAUNCH;
-  }
-
-  function serveBall() {
-    ball.x = 870;
-    ball.y = TABLE.plungerY - BALL.radius;
-    ball.vx = 0;
-    ball.vy = 0;
-    flippers.left.angle = FLIPPER.restAngle;
-    flippers.left.prevAngle = FLIPPER.restAngle;
-    flippers.right.angle = RIGHT_REST;
-    flippers.right.prevAngle = RIGHT_REST;
-    state.phase = 'ready';
-    state.plungerCharge = 0;
-    state.plungerHeld = false;
-    state.ramp.active = false;
-    state.ramp.t = 0;
-    state.saveAvailable = true;
-  }
-
-  function loseBall() {
-    state.ballsLeft -= 1;
-    if (state.ballsLeft > 0) {
-      serveBall();
-      return EVENT_DRAIN;
-    }
-    state.phase = 'over';
-    state.plungerCharge = 0;
-    return EVENT_DRAIN | EVENT_OVER;
-  }
-
-  function collideSegment(x1, y1, x2, y2, rest) {
-    const closest = closestOnSegment(ball.x, ball.y, x1, y1, x2, y2);
-    let nx = ball.x - closest.x;
-    let ny = ball.y - closest.y;
-    const dist = Math.hypot(nx, ny);
-    if (dist >= ball.radius || dist === 0) return;
-    nx /= dist;
-    ny /= dist;
-    ball.x = closest.x + nx * ball.radius;
-    ball.y = closest.y + ny * ball.radius;
-    const vn = ball.vx * nx + ball.vy * ny;
-    if (vn < 0) {
-      ball.vx -= (1 + rest) * vn * nx;
-      ball.vy -= (1 + rest) * vn * ny;
+  for (const e of state.embers) {
+    e.y -= e.speed * dt;
+    e.x += Math.sin(state.time * 0.9 + e.sway) * 6 * dt;
+    if (e.y < 66) {
+      e.y = 770;
+      e.x = randRange(state.rng, FIELD.left + 6, FIELD.divider - 6);
     }
   }
 
-  function collideCircle(cx, cy, radius, rest, kick) {
-    let nx = ball.x - cx;
-    let ny = ball.y - cy;
-    const dist = Math.hypot(nx, ny);
-    const minDist = ball.radius + radius;
-    if (dist >= minDist || dist === 0) return false;
-    nx /= dist;
-    ny /= dist;
-    ball.x = cx + nx * minDist;
-    ball.y = cy + ny * minDist;
-    const vn = ball.vx * nx + ball.vy * ny;
-    if (vn < 0) {
-      ball.vx -= (1 + rest) * vn * nx;
-      ball.vy -= (1 + rest) * vn * ny;
-    }
-    if (kick > 0) {
-      ball.vx += nx * kick;
-      ball.vy += ny * kick;
-    }
-    return true;
+  if (state.screen !== 'play' || state.paused) return;
+
+  // Fire trail: remember where the ball has just been.
+  if (b.mode === 'play') {
+    b.trail.unshift({ x: b.x, y: b.y });
+    if (b.trail.length > 9) b.trail.length = 9;
+  } else {
+    b.trail.length = 0;
   }
 
-  function flipperTip(flipper, pivot) {
-    return {
-      x: pivot.x + FLIPPER.length * Math.cos(flipper.angle),
-      y: pivot.y + FLIPPER.length * Math.sin(flipper.angle),
-    };
-  }
-
-  function updateFlipper(flipper, pivot, restAngle, activeAngle, pressed, dt) {
-    const target = pressed ? activeAngle : restAngle;
-    const speed = pressed ? FLIPPER.snapSpeed : FLIPPER.returnSpeed;
-    flipper.prevAngle = flipper.angle;
-    if (flipper.angle < target) flipper.angle = Math.min(target, flipper.angle + speed * dt);
-    else if (flipper.angle > target) flipper.angle = Math.max(target, flipper.angle - speed * dt);
-    return flipper;
-  }
-
-  function collideFlipper(flipper, pivot) {
-    const tip = flipperTip(flipper, pivot);
-    const closest = closestOnSegment(ball.x, ball.y, pivot.x, pivot.y, tip.x, tip.y);
-    let nx = ball.x - closest.x;
-    let ny = ball.y - closest.y;
-    const dist = Math.hypot(nx, ny);
-    if (dist >= ball.radius + 7 || dist === 0) return;
-    nx /= dist;
-    ny /= dist;
-    ball.x = closest.x + nx * (ball.radius + 7);
-    ball.y = closest.y + ny * (ball.radius + 7);
-    // The contact point's own velocity, from the flipper's swing, is what snaps the ball up.
-    const omega = (flipper.angle - flipper.prevAngle) / (1 / 60 / SUBSTEPS);
-    const rx = closest.x - pivot.x;
-    const ry = closest.y - pivot.y;
-    const pvx = -omega * ry;
-    const pvy = omega * rx;
-    const rvx = ball.vx - pvx;
-    const rvy = ball.vy - pvy;
-    const vn = rvx * nx + rvy * ny;
-    if (vn < 0) {
-      ball.vx -= 1.35 * vn * nx;
-      ball.vy -= 1.35 * vn * ny;
-    }
-    // A rising flipper adds a little extra lift so a timed hit really launches the ball.
-    if (Math.abs(omega) > 6 && ny < 0) ball.vy -= 140;
-  }
-
-  function updateTimers(dt) {
-    for (const bumper of bumpers) bumper.flash = Math.max(0, bumper.flash - dt);
-    for (const sling of slings) sling.flash = Math.max(0, sling.flash - dt);
-    if (state.comboTimer > 0) state.comboTimer = Math.max(0, state.comboTimer - dt);
-    if (state.galaxyTimer > 0) state.galaxyTimer = Math.max(0, state.galaxyTimer - dt);
-    if (state.ballSave > 0) state.ballSave = Math.max(0, state.ballSave - dt);
-    if (state.bigFlash > 0) state.bigFlash = Math.max(0, state.bigFlash - dt);
-    if (state.orbitCooldown > 0) state.orbitCooldown = Math.max(0, state.orbitCooldown - dt);
-    if (state.comboCooldown > 0) state.comboCooldown = Math.max(0, state.comboCooldown - dt);
-    for (let index = popups.length - 1; index >= 0; index -= 1) {
-      popups[index].life -= dt;
-      if (popups[index].life <= 0) popups.splice(index, 1);
-    }
-    refreshMultiplier();
-    state.comboLit = state.comboTimer > 0;
-  }
-
-  /** The spinner: while the ball is inside its trigger zone the disc spins at full speed
-   * and every tick of contact scores quietly (no popup: it would spam the table). Away
-   * from the ball the disc spins down and the contact clock resets for the next pass. */
-  function updateSpinner(events, dt, attract) {
-    const spinner = state.spinner;
-    const dx = ball.x - SPINNER.x;
-    const dy = ball.y - SPINNER.y;
-    const inZone = Math.hypot(dx, dy) < SPINNER.triggerRadius && state.phase !== 'over';
-    if (inZone) {
-      spinner.speed = SPINNER.spinSpeed;
-      spinner.contact += dt;
-      while (spinner.contact >= SPINNER.tickSeconds) {
-        spinner.contact -= SPINNER.tickSeconds;
-        if (!attract) {
-          state.stats.spinnerTicks += 1;
-          state.score += SPINNER.points * state.multiplier;
-          events |= EVENT_SPINNER;
-        }
-      }
+  // Riding a lava river: kinematic along the bezier, then released.
+  if (b.mode === 'ramp' && b.ramp) {
+    b.rampT += dt / RAMP_RIDE_SECONDS;
+    const ramp = b.ramp;
+    if (b.rampT >= 1) {
+      b.mode = 'play';
+      b.ramp = null;
+      b.x = ramp.p1.x;
+      b.y = ramp.p1.y;
+      b.vx = ramp.exitDir.x * ramp.exitSpeed;
+      b.vy = ramp.exitDir.y * ramp.exitSpeed;
     } else {
-      spinner.contact = 0;
-      spinner.speed = Math.max(0, spinner.speed - 26 * dt);
-    }
-    spinner.angle += spinner.speed * dt;
-    return events;
-  }
-
-  function updateSensors(events, attract) {
-    // Pop bumpers: score, flash and kick the ball away.
-    for (const bumper of bumpers) {
-      const dx = ball.x - bumper.x;
-      const dy = ball.y - bumper.y;
-      const dist = Math.hypot(dx, dy);
-      if (dist < ball.radius + BUMPER.radius && dist > 0) {
-        const nx = dx / dist;
-        const ny = dy / dist;
-        // A little random spread keeps the bounce from ever repeating exactly.
-        const jitter = (random() - 0.5) * 0.6;
-        const kx = nx * Math.cos(jitter) - ny * Math.sin(jitter);
-        const ky = nx * Math.sin(jitter) + ny * Math.cos(jitter);
-        ball.x = bumper.x + kx * (ball.radius + BUMPER.radius);
-        ball.y = bumper.y + ky * (ball.radius + BUMPER.radius);
-        const vn = ball.vx * kx + ball.vy * ky;
-        if (vn < 0) {
-          ball.vx -= 1.9 * vn * kx;
-          ball.vy -= 1.9 * vn * ky;
-        }
-        ball.vx += kx * 240;
-        ball.vy += ky * 240;
-        bumper.flash = FLASH_SECONDS;
-        if (!attract) {
-          state.stats.bumperHits += 1;
-          if (state.jackpotLit) {
-            state.jackpotLit = false;
-            for (const letter of galaxy) letter.lit = false;
-            const gained = addScore(POINTS.jackpot, bumper.x, bumper.y - 34, 'JACKPOT');
-            state.lastEvent = `JACKPOT +${formatScore(gained)}`;
-            popups.push({ x: 623, y: 110, text: 'JACKPOT!', life: 1.4 });
-            events |= EVENT_JACKPOT | EVENT_BIG;
-          } else {
-            addScore(POINTS.bumper, bumper.x, bumper.y - 34, 'BUMPER');
-            events |= EVENT_BUMPER;
-          }
-        } else {
-          events |= EVENT_BUMPER;
-        }
-      }
-    }
-    // Static posts.
-    for (const post of POSTS) collideCircle(post.x, post.y, post.radius, 0.7, 0);
-    // Slingshots: entering the triangle kicks the ball down onto the flipper and scores.
-    for (let slingIndex = 0; slingIndex < slings.length; slingIndex += 1) {
-      const sling = slings[slingIndex];
-      const [a, b, c] = sling.points;
-      const inside = pointInTriangle(ball.x, ball.y, a, b, c);
-      if (inside && !sling.inside) {
-        const cx = (a.x + b.x + c.x) / 3;
-        const cy = (a.y + b.y + c.y) / 3;
-        const kick = slingIndex === 0 ? SLINGSHOT.leftKick : SLINGSHOT.rightKick;
-        ball.vx = kick.x * SLINGSHOT.kick;
-        ball.vy = kick.y * SLINGSHOT.kick;
-        sling.flash = FLASH_SECONDS;
-        if (!attract) {
-          addScore(POINTS.slingshot, cx, cy - 20, 'SLING');
-          events |= EVENT_SLING;
-        } else {
-          events |= EVENT_SLING;
-        }
-      }
-      sling.inside = inside;
-    }
-    // GALAXY rollover stars: lighting every letter arms the JACKPOT.
-    for (let index = 0; index < galaxy.length; index += 1) {
-      const letter = galaxy[index];
-      const dx = ball.x - GALAXY.starX[index];
-      const dy = ball.y - GALAXY.starY;
-      const inside = Math.hypot(dx, dy) < ball.radius + GALAXY.sensorRadius;
-      if (inside && !letter.inside && !letter.lit) {
-        letter.lit = true;
-        if (!attract) {
-          addScore(POINTS.rollover, GALAXY.starX[index], GALAXY.starY - 24, 'ROLLOVER');
-          events |= EVENT_ROLLOVER;
-          if (galaxy.every((entry) => entry.lit)) {
-            completeGalaxy();
-            events |= EVENT_BIG;
-          }
-        } else {
-          events |= EVENT_ROLLOVER;
-        }
-      }
-      letter.inside = inside;
-    }
-    // COMBO x2 target on the right.
-    {
-      const dx = ball.x - COMBO.x;
-      const dy = ball.y - COMBO.y;
-      const inside = Math.hypot(dx, dy) < ball.radius + COMBO.radius;
-      if (inside && state.comboCooldown === 0) {
-        state.comboCooldown = 1;
-        state.comboTimer = MULTIPLIER.comboSeconds;
-        refreshMultiplier();
-        if (!attract) {
-          state.lastEvent = 'COMBO x2 ACTIVE';
-          addScore(500, COMBO.x, COMBO.y - 30, 'COMBO x2');
-          events |= EVENT_COMBO;
-        } else {
-          events |= EVENT_COMBO;
-        }
-      }
-    }
-    // Orbit sensor at the top right: only a ball sweeping right around the arch counts.
-    {
-      const dx = ball.x - ORBIT.x;
-      const dy = ball.y - ORBIT.y;
-      if (Math.hypot(dx, dy) < ball.radius + ORBIT.radius && ball.vx > 50 && state.orbitCooldown === 0) {
-        state.orbitCooldown = 1;
-        if (!attract) {
-          addScore(POINTS.orbit, ORBIT.x, ORBIT.y - 30, 'ORBIT');
-          events |= EVENT_ORBIT;
-        } else {
-          events |= EVENT_ORBIT;
-        }
-      }
-    }
-    // Ramp mouth: a ball climbing the left side rides the ramp for a big score.
-    if (!state.ramp.active) {
-      const dx = ball.x - RAMP.mouth.x;
-      const dy = ball.y - RAMP.mouth.y;
-      if (Math.hypot(dx, dy) < ball.radius + RAMP.mouth.radius && ball.vy < -80) {
-        state.ramp.active = true;
-        state.ramp.t = 0;
-        if (!attract) {
-          state.stats.ramps += 1;
-          const gained = addScore(POINTS.ramp, RAMP.mouth.x, RAMP.mouth.y - 30, 'RAMP');
-          state.lastEvent = `RAMP SHOT +${formatScore(gained)}`;
-          events |= EVENT_RAMP | EVENT_BIG;
-        } else {
-          events |= EVENT_RAMP;
-        }
-      }
-    }
-    return events;
-  }
-
-  function integrate(dt, attract) {
-    if (state.ramp.active) {
-      state.ramp.t += dt / RAMP.rideSeconds;
-      if (state.ramp.t >= 1) {
-        state.ramp.active = false;
-        ball.x = RAMP.path.p3.x;
-        ball.y = RAMP.path.p3.y;
-        ball.vx = RAMP.exitVelocity.x;
-        ball.vy = RAMP.exitVelocity.y;
-      } else {
-        const point = bezier(RAMP.path.p0, RAMP.path.p1, RAMP.path.p2, RAMP.path.p3, state.ramp.t);
-        ball.x = point.x;
-        ball.y = point.y;
-        ball.vx = 0;
-        ball.vy = 0;
-      }
+      const t = b.rampT * b.rampT * (3 - 2 * b.rampT);
+      const pos = bezier(ramp.p0, ramp.c, ramp.p1, t);
+      b.x = pos.x;
+      b.y = pos.y;
       return;
     }
-    ball.vy += GRAVITY * dt;
-    ball.x += ball.vx * dt;
-    ball.y += ball.vy * dt;
-    const speed = Math.hypot(ball.vx, ball.vy);
-    if (speed > BALL.maxSpeed) {
-      ball.vx = (ball.vx / speed) * BALL.maxSpeed;
-      ball.vy = (ball.vy / speed) * BALL.maxSpeed;
-    }
-    for (const wall of WALLS) collideSegment(wall.x1, wall.y1, wall.x2, wall.y2, wall.rest);
-    collideFlipper(flippers.left, FLIPPER.leftPivot);
-    collideFlipper(flippers.right, FLIPPER.rightPivot);
-    // The ball's light trail only shows while it moves fast.
-    if (speed > 450) {
-      trail.push({ x: ball.x, y: ball.y });
-      if (trail.length > TRAIL_LENGTH) trail.shift();
-    } else if (trail.length > 0) {
-      trail.shift();
-    }
   }
 
-  /**
-   * One fixed step. `controls` is { left, right, plunger } (each held or not). `mode` is
-   * 'play' for a real game or 'attract' for the title screen's backdrop, where nothing scores
-   * and a drained ball is served again.
-   */
-  function step(dt, controls, mode) {
-    const attract = mode === 'attract';
-    let events = 0;
-    state.time += dt;
-    updateTimers(dt);
-
-    const leftPressed = state.phase === 'over' ? false : Boolean(controls.left);
-    const rightPressed = state.phase === 'over' ? false : Boolean(controls.right);
-    if (leftPressed !== flippers.left.pressed || rightPressed !== flippers.right.pressed) {
-      if (leftPressed || rightPressed) events |= EVENT_FLIP;
+  if (b.mode === 'play') {
+    b.vy += GRAVITY * dt;
+    const sp = Math.hypot(b.vx, b.vy);
+    if (sp > MAX_SPEED) {
+      b.vx = (b.vx / sp) * MAX_SPEED;
+      b.vy = (b.vy / sp) * MAX_SPEED;
     }
-    flippers.left.pressed = leftPressed;
-    flippers.right.pressed = rightPressed;
+    b.x += b.vx * dt;
+    b.y += b.vy * dt;
 
-    // The plunger: hold to charge, release to launch. In attract mode it charges itself.
-    const inLane = ball.x > TABLE.laneDivider && ball.y > TABLE.plungerY - 60;
-    const restingInLane = inLane && Math.abs(ball.vy) < 60 && state.phase !== 'over';
-    if (restingInLane) {
-      const holding = attract || Boolean(controls.plunger);
-      if (holding) {
-        state.plungerCharge = Math.min(1, state.plungerCharge + dt / PLUNGER.chargeSeconds);
-        state.plungerHeld = true;
-      } else if (state.plungerHeld) {
-        state.plungerHeld = false;
-        if (attract) {
-          // Attract mode relaunches at a fixed strong charge so the backdrop keeps moving.
-          state.plungerCharge = 0.72;
+    // Rock walls and the top arch.
+    for (const w of WALLS) collideSegment(b, w[0], w[1], w[2], w[3], WALL_BOUNCE);
+    for (const s of archSegments()) collideSegment(b, s[0], s[1], s[2], s[3], WALL_BOUNCE);
+
+    // Crater bumpers kick hard and throw lava.
+    for (let i = 0; i < BUMPERS.length; i++) {
+      if (collideCircle(b, BUMPERS[i], 0.9, BUMPER_KICK)) onBumper(state, i);
+    }
+    // Rock posts just bounce.
+    for (const p of POSTS) collideCircle(b, p, 0.5, 0);
+    // Dragon head and chest are the main target.
+    if (collideCircle(b, DRAGON_HEAD, 0.7, 340)) onDragon(state);
+    else if (collideCircle(b, DRAGON_CHEST, 0.7, 340)) onDragon(state);
+    // The central crater: an armed crater swallows the ball and erupts.
+    if (state.armed && dist(b.x, b.y, CRATER.x, CRATER.y) < 30) {
+      onEruption(state);
+    } else {
+      collideCircle(b, CRATER, 0.45, 0);
+    }
+    // Slingshots: any edge contact kicks the ball away from the centroid.
+    const slings = [SLING_LEFT, SLING_RIGHT];
+    for (let s = 0; s < 2; s++) {
+      const tri = slings[s];
+      const cx = (tri[0].x + tri[1].x + tri[2].x) / 3;
+      const cy = (tri[0].y + tri[1].y + tri[2].y) / 3;
+      for (let e = 0; e < 3; e++) {
+        const a = tri[e];
+        const c = tri[(e + 1) % 3];
+        if (collideSegment(b, a.x, a.y, c.x, c.y, 0.4)) {
+          const d = Math.max(1, dist(b.x, b.y, cx, cy));
+          b.vx = ((b.x - cx) / d) * SLING_KICK;
+          b.vy = Math.abs((b.y - cy) / d) * SLING_KICK * 0.7 + 120;
+          onSling(state, s);
+          break;
         }
-        events |= launchBall();
-      }
-    } else {
-      state.plungerHeld = false;
-    }
-
-    const subDt = dt / SUBSTEPS;
-    for (let sub = 0; sub < SUBSTEPS; sub += 1) {
-      updateFlipper(flippers.left, FLIPPER.leftPivot, FLIPPER.restAngle, -FLIPPER.restAngle, leftPressed, subDt);
-      updateFlipper(flippers.right, FLIPPER.rightPivot, RIGHT_REST, RIGHT_ACTIVE, rightPressed, subDt);
-      if (state.phase !== 'over') integrate(subDt, attract);
-    }
-    if (state.phase !== 'over') {
-      events = updateSensors(events, attract);
-      events = updateSpinner(events, dt, attract);
-    }
-
-    // A ball that sits still on a guide or balanced on a flipper pivot gets a firm pop, so
-    // play never stalls on a point the flipper's swing cannot reach.
-    const speed = Math.hypot(ball.vx, ball.vy);
-    if (state.phase === 'playing' && !state.ramp.active && speed < 30 && !restingInLane) {
-      state.stuckTimer += dt;
-      if (state.stuckTimer > STUCK_SECONDS) {
-        ball.vx = (random() - 0.5) * 500;
-        ball.vy = -420;
-        state.stuckTimer = 0;
-      }
-    } else {
-      state.stuckTimer = 0;
-    }
-
-    // Drain: below the table, between the flippers.
-    if (state.phase === 'playing' && ball.y - ball.radius > TABLE.drainY) {
-      if (attract) {
-        serveBall();
-        events |= EVENT_DRAIN;
-      } else if (state.ballSave > 0) {
-        serveBall();
-        state.saveAvailable = false;
-        state.ballSave = 0;
-        state.lastEvent = 'BALL SAVED';
-        popups.push({ x: 623, y: 560, text: 'BALL SAVED!', life: 1.2 });
-        events |= EVENT_SAVE;
-      } else {
-        events |= loseBall();
       }
     }
-    return events;
+    // Flippers.
+    for (const f of state.flippers) collideFlipper(state, f);
+
+    // MAGMA rollover stones (flat sensors, the ball rolls over them).
+    for (let i = 0; i < STONES.length; i++) {
+      const st = STONES[i];
+      if (dist(b.x, b.y, st.x, st.y) < st.r + BALL_R - 4) onStone(state, i);
+    }
+    // Lava ramp entries: a slow, downward ball near a mouth is captured.
+    if (b.mode === 'play') {
+      for (let i = 0; i < RAMPS.length; i++) {
+        const r = RAMPS[i];
+        if (b.vy > 40 && b.vx > -190 && b.vx < 190 &&
+            dist(b.x, b.y, r.entry.x, r.entry.y) < r.entry.r + BALL_R) {
+          b.mode = 'ramp';
+          b.ramp = r;
+          b.rampT = 0;
+          state.rampFlash[i] = 0.7;
+          addScore(state, SCORE.ramp, r.entry.x, r.entry.y);
+          state.events.push('ramp');
+          break;
+        }
+      }
+    }
+
+    if (b.y - BALL_R > FIELD.bottom) onDrain(state);
   }
-
-  reset();
-  return { state, reset, step };
 }
