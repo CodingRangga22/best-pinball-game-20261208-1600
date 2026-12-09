@@ -1,541 +1,1111 @@
-// KRAKATOA RISING - the rules of the table, with no drawing and no browser in
-// it. Fixed-timestep physics: gravity, rock walls, the top arch, crater
-// bumpers, slingshots, the dragon target, MAGMA rollover stones, lava river
-// ramps, the plunger and launch lane, ball save, the combo multiplier and the
-// ERUPTION jackpot. Sound requests are queued as short event names on
-// state.events for main.js to voice.
+// KRAKATOA RISING - the rules of the 3D table, with no drawing and no
+// browser in it. Everything lives in TABLE coordinates (600 x 780, see
+// config.js); the renderer projects those coordinates to the screen, so
+// what is drawn is always exactly where the physics has it.
+//
+// Fixed-substep physics for up to three live balls: gravity, the arch
+// and orbit guide, rock walls, metal rails, lit slingshots, crater pop
+// bumpers, the M-A-G rollover discs, the L-A-V drop plates, the spinner
+// gate, the dragon's mouth, two ramp rides, the LOCK dock and
+// multiball, the plunger lane, the ball save, the combo multiplier, the
+// building JACKPOT and the ERUPTION.
+//
+// BALL SAVE (the v8 rule): the save lamp lights for 10 seconds after
+// every launch, but a rescue is earned at most ONCE per ball number -
+// world.saveUsed resets ONLY in startGame() and at the moment ballNum
+// increments. serveBall() and the plunger launch never touch it, so a
+// ball can never be rescued twice and a game with no flipper input
+// always ends.
+//
+// ERUPTION: dragon-mouth hits (tiered 3, then 5, then 8 per game) drain
+// the health bar; when the bar is empty AND all three discs are lit,
+// ERUPTION fires - discs and hit counter reset, the bar refills, the
+// centre post rises for the rest of the ball, and for 15 seconds a
+// mouth hit pays the JACKPOT that bumper hits have been building.
+//
+// LOCK AND MULTIBALL: a ball rolling into the LOCK dock is captured and
+// held. Capturing the last live ball serves a fresh one, so play never
+// stalls. The second capture starts MULTIBALL: the two held balls are
+// released and one more is served and auto-launched - three balls live
+// at once. Drained balls during multiball are simply lost; the ball
+// number ends only when the last live ball drains (the one-rescue save
+// rule still applies to that last ball). During multiball the dock can
+// hold at most one ball toward the next multiball.
+//
+// FIELD MULTIPLIER: the multiplier shown by the floor inserts. It
+// starts at 1x, rises by 1 for each M-A-G disc lit and by 1 more when
+// all three L-A-V plates are down, capped at 5x. It applies to bumper
+// and plate points, and it resets to 1x when a ball number ends (a
+// drain during multiball that leaves balls in play does not reset it).
+//
+// An anti-stuck safeguard watches every live ball's range box and frees
+// a parked ball, so the game can never deadlock on a shelf. Sound
+// requests are queued as short event names on world.events for main.js.
 
 import {
-  ARCH, BALL_HOME, BALL_R, BALL_SAVE_SECONDS, BUMPERS, COMBO_WINDOW, CRATER,
-  DRAGON_CHARGE_MAX, DRAGON_CHEST, DRAGON_HEAD, FIELD, FLIPPER, GRAVITY,
-  HOUSE_HIGH_SCORE, MAX_SPEED, POSTS, RAMPS, RAMP_RIDE_SECONDS, SCORE,
-  SLING_KICK, SLING_LEFT, SLING_RIGHT, STONES, WALLS, BUMPER_KICK, WALL_BOUNCE,
+  ARCH, BALL_R, BUMPERS, BUMPER_R, CENTER_POST, DISCS, DISC_R, DIVIDER_X,
+  DRAIN_Y, ERUPTION_TIERS, ERUPTION_WINDOW, FLIPPERS, INLANES, JACKPOT_BASE,
+  JACKPOT_BUILD, LOCK, MOUTH, PHYS, PLATES, PLATE_R, PLATE_RESET, PLUNGER,
+  POSTS, RAMPS, SCORES, SEGMENTS, SPINNER, WALL_L, WALL_R,
 } from './config.js';
-import { clamp, dist, mulberry32, randRange } from './random.js';
+import { clamp, lerp, mulberry32, TAU } from './random.js';
 
-export const STEP = 1 / 240; // physics substep, seconds
+// ---------------------------------------------------------------- helpers
 
-function makeBall() {
+// Sample a ramp's [x, y, h] waypoints into a polyline with cumulative
+// lengths, once. The ride follows this path at a fixed pace.
+function buildRampPath(ramp) {
+  const pts = [];
+  for (let i = 0; i < ramp.samples.length - 1; i++) {
+    const [x0, y0, h0] = ramp.samples[i];
+    const [x1, y1, h1] = ramp.samples[i + 1];
+    const n = 30;
+    for (let j = 0; j < n; j++) {
+      const t = j / n;
+      pts.push({ x: lerp(x0, x1, t), y: lerp(y0, y1, t), h: lerp(h0, h1, t), d: 0 });
+    }
+  }
+  const last = ramp.samples[ramp.samples.length - 1];
+  pts.push({ x: last[0], y: last[1], h: last[2], d: 0 });
+  let total = 0;
+  for (let i = 1; i < pts.length; i++) {
+    total += Math.hypot(pts[i].x - pts[i - 1].x, pts[i].y - pts[i - 1].y);
+    pts[i].d = total;
+  }
+  return { pts, total };
+}
+
+function pathPoint(path, d) {
+  const pts = path.pts;
+  if (d <= 0) return { ...pts[0], tx: 1, ty: 0 };
+  if (d >= path.total) {
+    const a = pts[pts.length - 2], b = pts[pts.length - 1];
+    const l = Math.hypot(b.x - a.x, b.y - a.y) || 1;
+    return { ...b, tx: (b.x - a.x) / l, ty: (b.y - a.y) / l };
+  }
+  let lo = 0, hi = pts.length - 1;
+  while (lo < hi - 1) { const mid = (lo + hi) >> 1; if (pts[mid].d <= d) lo = mid; else hi = mid; }
+  const a = pts[lo], b = pts[hi];
+  const t = (d - a.d) / ((b.d - a.d) || 1);
+  const l = Math.hypot(b.x - a.x, b.y - a.y) || 1;
   return {
-    x: BALL_HOME.x, y: BALL_HOME.y, vx: 0, vy: 0,
-    mode: 'lane', // lane | play | ramp | frozen
-    ramp: null, rampT: 0,
-    trail: [],
+    x: lerp(a.x, b.x, t), y: lerp(a.y, b.y, t), h: lerp(a.h, b.h, t),
+    tx: (b.x - a.x) / l, ty: (b.y - a.y) / l,
   };
 }
 
-function makeFlipper(pivot, side) {
+function newBall(auto = false) {
   return {
-    pivot, side, // side: -1 left, +1 right
-    angle: side < 0 ? FLIPPER.rest : Math.PI - FLIPPER.rest,
-    prevAngle: 0, omega: 0, pressed: false,
+    x: PLUNGER.cx, y: PLUNGER.restY, vx: 0, vy: 0,
+    live: false, onPlunger: true, auto, autoT: 0,
+    ramp: null, h: 0, trail: [],
+    stuckT: 0, stuckBox: null,
   };
 }
 
-export function createState(seed) {
-  const rng = mulberry32(seed * 7919 + 13);
-  const embers = [];
-  for (let i = 0; i < 42; i++) {
-    embers.push({
-      x: randRange(rng, FIELD.left + 6, FIELD.divider - 6),
-      y: randRange(rng, 70, 770),
-      r: randRange(rng, 1.2, 3.2),
-      speed: randRange(rng, 14, 42),
-      sway: randRange(rng, 0, Math.PI * 2),
+// ---------------------------------------------------------------- factory
+
+export function createWorld(seed = 1) {
+  const world = {
+    seed,
+    rng: mulberry32(seed * 7919 + 13),
+    time: 0,
+    state: 'ready',           // ready | playing | over
+    paused: false,
+    attract: false,           // staged start scene only: full attract lighting
+    score: 0,
+    highScore: 250000,
+    newHigh: false,
+    ballNum: 1,
+    chain: 0,                 // combo chain of quick scoring hits
+    comboTimer: 0,
+    mult: 1,                  // field multiplier (floor inserts show it)
+    discs: DISCS.map(() => false),
+    discCool: DISCS.map(() => 0),
+    plates: PLATES.map(() => ({ down: false, timer: 0 })),
+    spinner: { angle: 0.6, vel: 0, cool: 0, revAcc: 0 },
+    mouthHits: 0,             // dragon-mouth hits since the last ERUPTION
+    mouthCool: 0,
+    eruptions: 0,             // ERUPTIONS fired this game (drives the tiers)
+    eruptionTimer: 0,         // seconds of ERUPTION window left (jackpot live)
+    postUp: false,            // centre post raised (rest of the current ball)
+    jackpot: JACKPOT_BASE,
+    jackpotFlash: 0,
+    fireCount: 0,             // BREATHE FIRE events this game (ramps + mouth)
+    locksHeld: 0,             // balls currently held in the LOCK dock
+    multiball: false,
+    multiballDone: false,     // mission latch: multiball reached this game
+    balls: [newBall()],
+    serveQueue: [],
+    plunger: { held: false, charge: 0 },
+    flippers: {
+      left: { angle: FLIPPERS.rest, omega: 0, pressed: false },
+      right: { angle: FLIPPERS.rest, omega: 0, pressed: false },
+    },
+    dragon: { breath: 0, mouthFlash: 0, asleep: false },
+    bumperFlash: BUMPERS.map(() => 0),
+    bumperRing: BUMPERS.map(() => 0),
+    slingFlash: { left: 0, right: 0 },
+    inlaneCool: INLANES.map(() => 0),
+    saveTimer: 0,
+    saveUsed: false,
+    message: null,            // { text, t, life } centre-table flash text
+    floats: [],               // { x, y, text, t, life, size }
+    particles: [],            // { x, y, vx, vy, t, life, size, kind }
+    events: [],               // sound event names for main.js
+    rampPaths: RAMPS.map(buildRampPath),
+    trailClock: 0,
+  };
+  return world;
+}
+
+// Dragon-mouth hits the NEXT eruption demands: 3, then 5, then 8 forever.
+export function eruptionRequirement(world) {
+  return ERUPTION_TIERS[Math.min(world.eruptions, ERUPTION_TIERS.length - 1)];
+}
+
+// The health bar is the tier made visible: each mouth hit drains one
+// tier's worth, so the bar empties exactly when the tier is met.
+export function healthFrac(world) {
+  return clamp(1 - world.mouthHits / eruptionRequirement(world), 0, 1);
+}
+
+export function comboMult(world) {
+  if (world.chain >= 5) return 3;
+  if (world.chain >= 2) return 2;
+  return 1;
+}
+
+// Raise the field multiplier one step (a disc lit, or the plate set
+// completed), never past the 5x insert.
+function raiseMult(world) {
+  world.mult = Math.min(5, world.mult + 1);
+}
+
+// The four missions, live and honest, for the left panel.
+export function missions(world) {
+  const tier = eruptionRequirement(world);
+  const lit = world.discs.filter(Boolean).length;
+  const armed = lit >= 3 || world.mouthHits >= tier;
+  return [
+    {
+      name: 'LIGHT ALL MAGMA',
+      status: lit >= 3 ? 'DONE' : `${lit} / 3`,
+      tone: lit >= 3 ? 'done' : lit > 0 ? 'progress' : 'idle',
+    },
+    {
+      name: 'LOCK 2 BALLS',
+      // Held balls are progress toward the NEXT multiball; with none
+      // held, a multiball already reached this game reads DONE.
+      status: world.locksHeld > 0 ? `${world.locksHeld} / 2` : world.multiballDone ? 'DONE' : '0 / 2',
+      tone: world.locksHeld > 0 ? 'progress' : world.multiballDone ? 'done' : 'idle',
+    },
+    {
+      name: 'BREATHE FIRE x3',
+      status: world.fireCount >= 3 ? 'DONE' : `${Math.min(world.fireCount, 3)} / 3`,
+      tone: world.fireCount >= 3 ? 'done' : world.fireCount > 0 ? 'progress' : 'idle',
+    },
+    {
+      name: 'ERUPTION',
+      status: armed ? 'ARMED' : `${world.mouthHits} / ${tier}`,
+      tone: armed ? 'armed' : world.mouthHits > 0 ? 'progress' : 'idle',
+    },
+  ];
+}
+
+export function addFloat(world, x, y, text, size = 30, life = 1.3) {
+  world.floats.push({ x, y, text, t: 0, life, size });
+  if (world.floats.length > 8) world.floats.shift();
+}
+
+export function spawnBurst(world, x, y, n, kind = 'lava', power = 260) {
+  for (let i = 0; i < n; i++) {
+    if (world.particles.length > 420) return;
+    const a = world.rng() * TAU;
+    const sp = power * (0.3 + world.rng() * 0.9);
+    world.particles.push({
+      x, y,
+      vx: Math.cos(a) * sp, vy: Math.sin(a) * sp - 60,
+      t: 0, life: 0.5 + world.rng() * 0.7,
+      size: 2.5 + world.rng() * 4.5, kind,
     });
   }
-  return {
-    time: 0,
-    screen: 'title', // title | play | over
-    paused: false,
-    score: 0,
-    highScore: HOUSE_HIGH_SCORE,
-    newRecord: false,
-    ballNum: 1,
-    ballsLeft: 3,
-    ball: makeBall(),
-    flippers: [
-      makeFlipper(FLIPPER.leftPivot, -1),
-      makeFlipper(FLIPPER.rightPivot, 1),
-    ],
-    plungerCharge: 0,
-    charging: false,
-    saveTimer: 0,
-    comboChain: 0,
-    comboTimer: 0,
-    multiplier: 1,
-    charge: 0,          // dragon eruption charge 0..DRAGON_CHARGE_MAX
-    armed: false,       // MAGMA complete: the crater will erupt on entry
-    stones: STONES.map(() => ({ lit: false, cool: 0 })),
-    bumpers: BUMPERS.map(() => ({ flash: 0 })),
-    slingFlash: [0, 0],
-    dragonFlash: 0,
-    craterFlash: 0,
-    rampFlash: [0, 0],
-    eruptionT: 0,       // seconds since the eruption fired (for the fire burst)
-    flash: null,        // { text, t, ttl } big table-centre announcement
-    particles: [],
-    embers,
-    events: [],
-    rng,
-  };
 }
 
-export function newGame(state) {
-  state.screen = 'play';
-  state.score = 0;
-  state.newRecord = false;
-  state.ballNum = 1;
-  state.ballsLeft = 3;
-  state.charge = 0;
-  state.armed = false;
-  state.comboChain = 0;
-  state.comboTimer = 0;
-  state.multiplier = 1;
-  state.saveTimer = 0;
-  state.flash = null;
-  state.particles.length = 0;
-  for (const s of state.stones) { s.lit = false; s.cool = 0; }
-  serveBall(state);
+function setMessage(world, text, life = 1.4) {
+  world.message = { text, t: 0, life };
 }
 
-function serveBall(state) {
-  state.ball = makeBall();
-  state.plungerCharge = 0;
-  state.charging = false;
-  state.saveTimer = 0;
-}
-
-export function launchBall(state, power) {
-  const b = state.ball;
-  if (b.mode !== 'lane') return;
-  b.mode = 'play';
-  b.vy = -(760 + 640 * clamp(power, 0, 1));
-  b.vx = 0;
-  state.saveTimer = BALL_SAVE_SECONDS;
-  state.events.push('launch');
-}
-
-function addScore(state, base, x, y) {
-  const pts = base * state.multiplier;
-  state.score += pts;
-  if (state.score > state.highScore) {
-    state.highScore = state.score;
-    state.newRecord = true;
-  }
-  state.comboChain += 1;
-  state.comboTimer = COMBO_WINDOW;
-  state.multiplier = state.comboChain >= 6 ? 3 : state.comboChain >= 3 ? 2 : 1;
+function addScore(world, base, x, y, floatSize) {
+  const mult = comboMult(world);
+  const pts = base * mult;
+  world.score += pts;
+  world.chain += 1;
+  world.comboTimer = PHYS.comboWindow;
+  if (floatSize) addFloat(world, x, y, `+${pts.toLocaleString('en-US')}`, floatSize);
   return pts;
 }
 
-function setFlash(state, text, ttl) {
-  state.flash = { text, t: 0, ttl };
+function liveBalls(world) {
+  return world.balls.filter((b) => b.live);
 }
 
-export function burst(state, x, y, count, speed, colours) {
-  for (let i = 0; i < count; i++) {
-    const a = state.rng() * Math.PI * 2;
-    const v = randRange(state.rng, speed * 0.3, speed);
-    state.particles.push({
-      x, y,
-      vx: Math.cos(a) * v, vy: Math.sin(a) * v - 60,
-      life: 0, ttl: randRange(state.rng, 0.35, 0.8),
-      r: randRange(state.rng, 2, 5.5),
-      colour: colours[Math.floor(state.rng() * colours.length)],
-    });
-  }
+function plungerBall(world) {
+  return world.balls.find((b) => b.onPlunger) || null;
 }
 
-const LAVA_COLOURS = ['#ffc21f', '#ff7a1a', '#e83e0c', '#fff3b0'];
+// ---------------------------------------------------------------- game flow
 
-// ---------------------------------------------------------------- physics --
-
-function collideSegment(b, x1, y1, x2, y2, bounce) {
-  const dx = x2 - x1;
-  const dy = y2 - y1;
-  const len2 = dx * dx + dy * dy;
-  let t = ((b.x - x1) * dx + (b.y - y1) * dy) / len2;
-  t = clamp(t, 0, 1);
-  const cx = x1 + dx * t;
-  const cy = y1 + dy * t;
-  const d = dist(b.x, b.y, cx, cy);
-  if (d >= BALL_R || d === 0) return false;
-  const nx = (b.x - cx) / d;
-  const ny = (b.y - cy) / d;
-  b.x = cx + nx * BALL_R;
-  b.y = cy + ny * BALL_R;
-  const vn = b.vx * nx + b.vy * ny;
-  if (vn < 0) {
-    b.vx -= (1 + bounce) * vn * nx;
-    b.vy -= (1 + bounce) * vn * ny;
-  }
-  return true;
-}
-
-function collideCircle(b, c, bounce, minSpeed) {
-  const d = dist(b.x, b.y, c.x, c.y);
-  const minD = BALL_R + c.r;
-  if (d >= minD || d === 0) return false;
-  const nx = (b.x - c.x) / d;
-  const ny = (b.y - c.y) / d;
-  b.x = c.x + nx * minD;
-  b.y = c.y + ny * minD;
-  const vn = b.vx * nx + b.vy * ny;
-  if (vn < 0) {
-    b.vx -= (1 + bounce) * vn * nx;
-    b.vy -= (1 + bounce) * vn * ny;
-  }
-  if (minSpeed > 0) {
-    const sp = Math.hypot(b.vx, b.vy);
-    if (sp < minSpeed) {
-      b.vx = nx * minSpeed;
-      b.vy = ny * minSpeed;
-    }
-  }
-  return true;
-}
-
-function archSegments() {
-  // Sampled once: the underside of the top ellipse as short wall segments.
-  if (archSegments.cache) return archSegments.cache;
-  const pts = [];
-  const N = 28;
-  for (let i = 0; i <= N; i++) {
-    const a = Math.PI - (i / N) * Math.PI;
-    pts.push({
-      x: ARCH.cx + ARCH.rx * Math.cos(a),
-      y: ARCH.cy - ARCH.ry * Math.sin(a),
-    });
-  }
-  const segs = [];
-  for (let i = 0; i < N; i++) segs.push([pts[i].x, pts[i].y, pts[i + 1].x, pts[i + 1].y]);
-  archSegments.cache = segs;
-  return segs;
-}
-
-function flipperTip(f) {
-  return {
-    x: f.pivot.x + Math.cos(f.angle) * FLIPPER.len,
-    y: f.pivot.y + Math.sin(f.angle) * FLIPPER.len,
-  };
-}
-
-function updateFlipper(state, f, dt) {
-  const target = f.side < 0
-    ? (f.pressed ? FLIPPER.up : FLIPPER.rest)
-    : (f.pressed ? Math.PI - FLIPPER.up : Math.PI - FLIPPER.rest);
-  f.prevAngle = f.angle;
-  const maxStep = (Math.abs(FLIPPER.rest - FLIPPER.up) / FLIPPER.swingTime) * dt;
-  const diff = target - f.angle;
-  const step = clamp(diff, -maxStep, maxStep);
-  f.angle += step;
-  f.omega = dt > 0 ? step / dt : 0;
-}
-
-function collideFlipper(state, f) {
-  const b = state.ball;
-  const tip = flipperTip(f);
-  const dx = tip.x - f.pivot.x;
-  const dy = tip.y - f.pivot.y;
-  const len2 = dx * dx + dy * dy;
-  let t = ((b.x - f.pivot.x) * dx + (b.y - f.pivot.y) * dy) / len2;
-  t = clamp(t, 0, 1);
-  const cx = f.pivot.x + dx * t;
-  const cy = f.pivot.y + dy * t;
-  const d = dist(b.x, b.y, cx, cy);
-  const minD = BALL_R + FLIPPER.r;
-  if (d >= minD || d === 0) return;
-  const nx = (b.x - cx) / d;
-  const ny = (b.y - cy) / d;
-  b.x = cx + nx * minD;
-  b.y = cy + ny * minD;
-  const vn = b.vx * nx + b.vy * ny;
-  if (vn < 0) {
-    b.vx -= (1 + 0.35) * vn * nx;
-    b.vy -= (1 + 0.35) * vn * ny;
-  }
-  // A swinging flipper throws the ball: add the contact point's own velocity.
-  const swinging = (f.side < 0 && f.omega < -0.5) || (f.side > 0 && f.omega > 0.5);
-  if (swinging && ny < 0.4) {
-    const rx = cx - f.pivot.x;
-    const ry = cy - f.pivot.y;
-    const pvx = -f.omega * ry;
-    const pvy = f.omega * rx;
-    b.vx += pvx * 0.9;
-    b.vy += pvy * 0.9;
-    if (b.vy > -240) b.vy = -240 - Math.abs(pvy) * 0.25;
-    state.events.push('flip');
-  }
-}
-
-function bezier(p0, c, p1, t) {
-  const u = 1 - t;
-  return {
-    x: u * u * p0.x + 2 * u * t * c.x + t * t * p1.x,
-    y: u * u * p0.y + 2 * u * t * c.y + t * t * p1.y,
-  };
-}
-
-// ------------------------------------------------------------------ rules --
-
-function onBumper(state, i) {
-  const c = BUMPERS[i];
-  state.bumpers[i].flash = 0.28;
-  addScore(state, SCORE.bumper, c.x, c.y);
-  burst(state, c.x, c.y - c.r, 10, 320, LAVA_COLOURS);
-  state.events.push('bumper');
-}
-
-function onSling(state, which) {
-  state.slingFlash[which] = 0.2;
-  addScore(state, SCORE.sling, state.ball.x, state.ball.y);
-  state.events.push('sling');
-}
-
-function onDragon(state) {
-  state.dragonFlash = 0.3;
-  state.charge = Math.min(DRAGON_CHARGE_MAX, state.charge + 1);
-  addScore(state, SCORE.dragon, DRAGON_HEAD.x, DRAGON_HEAD.y);
-  burst(state, DRAGON_CHEST.x, DRAGON_CHEST.y, 12, 300, LAVA_COLOURS);
-  state.events.push('dragon');
-  if (state.charge >= DRAGON_CHARGE_MAX) setFlash(state, 'DRAGON ENRAGED', 0.9);
-}
-
-function onStone(state, i) {
-  const s = state.stones[i];
-  if (s.lit || s.cool > 0) return;
-  s.lit = true;
-  s.cool = 0.5;
-  addScore(state, SCORE.stone, STONES[i].x, STONES[i].y);
-  state.events.push('stone');
-  if (state.stones.every((k) => k.lit) && !state.armed) {
-    state.armed = true;
-    setFlash(state, 'ERUPTION ARMED', 1.1);
-    state.events.push('armed');
-  }
-}
-
-function onEruption(state) {
-  const b = state.ball;
-  state.armed = false;
-  state.charge = 0;
-  state.eruptionT = 0.0001;
-  state.craterFlash = 0.6;
-  state.score += SCORE.eruption; // the jackpot itself is never multiplied
-  if (state.score > state.highScore) {
-    state.highScore = state.score;
-    state.newRecord = true;
-  }
-  state.comboChain += 1;
-  state.comboTimer = COMBO_WINDOW;
-  for (const s of state.stones) { s.lit = false; s.cool = 0; }
-  burst(state, CRATER.x, CRATER.y, 46, 560, LAVA_COLOURS);
-  burst(state, DRAGON_HEAD.x, DRAGON_HEAD.y, 22, 420, LAVA_COLOURS);
-  setFlash(state, 'ERUPTION! +25,000', 1.4);
-  state.events.push('eruption');
-  // The crater throws the ball back up the table.
-  b.mode = 'play';
-  b.x = CRATER.x;
-  b.y = CRATER.y - CRATER.r - BALL_R - 2;
-  b.vx = randRange(state.rng, -90, 90);
-  b.vy = -690;
-}
-
-function onDrain(state) {
-  const b = state.ball;
-  if (state.saveTimer > 0) {
-    setFlash(state, 'BALL SAVED', 1.0);
-    state.events.push('saved');
-    serveBall(state);
+// Put a fresh ball on the plunger. NEVER touches saveUsed: the save is
+// reset only in startGame() and when ballNum increments (see drainBall).
+export function serveBall(world, opts = {}) {
+  if (plungerBall(world)) {
+    world.serveQueue.push(opts);
     return;
   }
-  state.events.push('drain');
-  state.ballsLeft -= 1;
-  state.comboChain = 0;
-  state.comboTimer = 0;
-  state.multiplier = 1;
-  state.saveTimer = 0;
-  if (state.ballsLeft <= 0) {
-    state.screen = 'over';
-    b.mode = 'lane';
-    b.x = BALL_HOME.x; b.y = BALL_HOME.y; b.vx = 0; b.vy = 0;
+  world.balls.push(newBall(!!opts.auto));
+  world.plunger.charge = 0;
+}
+
+export function startGame(world) {
+  world.score = 0;
+  world.ballNum = 1;
+  world.chain = 0;
+  world.comboTimer = 0;
+  world.mult = 1;
+  world.discs = DISCS.map(() => false);
+  world.plates = PLATES.map(() => ({ down: false, timer: 0 }));
+  world.spinner.vel = 0;
+  world.mouthHits = 0;
+  world.eruptions = 0;
+  world.eruptionTimer = 0;
+  world.postUp = false;
+  world.jackpot = JACKPOT_BASE;
+  world.jackpotFlash = 0;
+  world.fireCount = 0;
+  world.locksHeld = 0;
+  world.multiball = false;
+  world.multiballDone = false;
+  world.newHigh = false;
+  world.saveTimer = 0;
+  world.saveUsed = false;    // reset point 1 of 2: a new game
+  world.dragon.asleep = false;
+  world.dragon.breath = 0;
+  world.state = 'playing';
+  world.paused = false;
+  world.floats.length = 0;
+  world.particles.length = 0;
+  world.message = null;
+  world.balls = [];
+  world.serveQueue = [];
+  serveBall(world);
+  world.events.push('start');
+}
+
+function gameOver(world) {
+  world.state = 'over';
+  world.multiball = false;
+  world.dragon.asleep = true;
+  world.dragon.breath = 0;
+  if (world.score > world.highScore) {
+    world.highScore = world.score;
+    world.newHigh = true;
+  }
+  // A ball rests on the plunger behind the PLAY AGAIN panel.
+  world.balls = [newBall()];
+  world.events.push('gameover');
+}
+
+// A ball has drained. During multiball the ball is simply lost; the
+// ball number ends only when the LAST live ball drains, and that last
+// ball still gets the one-per-number save rescue.
+function drainBall(world, ball) {
+  world.balls = world.balls.filter((b) => b !== ball);
+  const live = liveBalls(world);
+  if (live.length > 0) {
+    if (world.multiball && live.length === 1) world.multiball = false;
+    world.events.push('drain');
+    return;
+  }
+  if (plungerBall(world) || world.serveQueue.length > 0) {
+    // More balls are already coming (a multiball serve is waiting).
+    if (world.multiball) world.multiball = false;
+    world.events.push('drain');
+    return;
+  }
+  // The last live ball is gone: the save gets its one say.
+  if (world.saveTimer > 0 && !world.saveUsed) {
+    world.saveUsed = true;
+    world.saveTimer = 0;
+    setMessage(world, 'BALL SAVED', 1.3);
+    world.events.push('save');
+    serveBall(world);
+    return;
+  }
+  world.events.push('drain');
+  if (world.multiball) world.multiball = false;
+  if (world.ballNum >= 3) {
+    gameOver(world);
   } else {
-    state.ballNum += 1;
-    serveBall(state);
+    world.ballNum += 1;
+    world.saveUsed = false;  // reset point 2 of 2: a new ball number
+    world.saveTimer = 0;
+    world.mult = 1;          // the field multiplier dies with the ball
+    world.postUp = false;    // the centre post drops with each new ball
+    for (const p of world.plates) { p.down = false; p.timer = 0; }
+    serveBall(world);
   }
 }
 
-// ------------------------------------------------------------------- step --
+// A ball rolled into the LOCK dock: captured and held.
+function captureBall(world, ball) {
+  world.balls = world.balls.filter((b) => b !== ball);
+  world.locksHeld += 1;
+  addScore(world, SCORES.lock, LOCK.x - 40, LOCK.y - 40, 30);
+  spawnBurst(world, LOCK.x, LOCK.y, 12, 'spark', 240);
+  world.events.push('lock');
+  if (world.locksHeld >= 2 && !world.multiball) {
+    startMultiball(world);
+    return;
+  }
+  const live = liveBalls(world);
+  if (live.length === 0 && !plungerBall(world)) {
+    // The lock stole the last live ball: serve a fresh one so play
+    // continues on the same ball number. A finished multiball is over.
+    if (world.multiball) world.multiball = false;
+    serveBall(world);
+  } else if (world.multiball && live.length === 1 && !plungerBall(world)) {
+    // The capture left one live ball and no ball waiting on the
+    // plunger: the multiball is over. (While a served ball still
+    // waits to launch, the multiball is NOT over - ending it here
+    // would re-open the dock at one held ball, and a second capture
+    // would then start a phantom second multiball on top of the
+    // balls still in play.)
+    world.multiball = false;
+  }
+}
 
-export function stepWorld(state, input, dt) {
-  state.time += dt;
-  const b = state.ball;
+function startMultiball(world) {
+  world.multiball = true;
+  world.multiballDone = true;
+  world.locksHeld = 0;
+  world.score += SCORES.multiball;
+  setMessage(world, 'MULTIBALL!', 1.6);
+  addFloat(world, LOCK.x - 60, LOCK.y - 70, `+${SCORES.multiball.toLocaleString('en-US')}`, 34);
+  world.events.push('multiball');
+  // The two held balls spill out of the dock back onto the playfield,
+  // down-left of it and WELL clear of its own capture circle, poured
+  // into the upper-right field: they fall past the crown crater's
+  // right flank, which scatters them into open play.
+  const a = newBall();
+  a.onPlunger = false; a.live = true;
+  a.x = LOCK.x - 54; a.y = LOCK.y + 34; a.vx = -170; a.vy = 50;
+  const b = newBall();
+  b.onPlunger = false; b.live = true;
+  b.x = LOCK.x - 24; b.y = LOCK.y + 62; b.vx = -70; b.vy = 90;
+  world.balls.push(a, b);
+  // And one more is served, auto-launched so the player can keep
+  // flipping: three balls live at once.
+  serveBall(world, { auto: true });
+}
 
-  // Flippers follow input in every screen so staged scenes can pose them.
-  state.flippers[0].pressed = !!input.left;
-  state.flippers[1].pressed = !!input.right;
-  for (const f of state.flippers) updateFlipper(state, f, dt);
+function erupt(world) {
+  world.score += SCORES.eruption;
+  world.mouthHits = 0;
+  world.eruptions += 1;
+  world.discs = DISCS.map(() => false);
+  world.postUp = true;       // the centre post rises for the rest of the ball
+  world.eruptionTimer = ERUPTION_WINDOW;
+  world.dragon.breath = 1.7;
+  world.dragon.mouthFlash = 1;
+  spawnBurst(world, MOUTH.x, MOUTH.y + 10, 70, 'lava', 380);
+  spawnBurst(world, MOUTH.x, MOUTH.y + 10, 26, 'spark', 520);
+  addFloat(world, MOUTH.x, MOUTH.y + 120, `+${SCORES.eruption.toLocaleString('en-US')}`, 40, 1.7);
+  setMessage(world, 'ERUPTION!', 1.7);
+  world.events.push('eruption');
+}
 
-  // Plunger charging while the ball waits in the lane.
-  if (state.screen === 'play' && b.mode === 'lane') {
-    if (input.plunger) {
-      state.charging = true;
-      state.plungerCharge = clamp(state.plungerCharge + dt / 0.9, 0, 1);
-    } else if (state.charging) {
-      launchBall(state, 0.25 + 0.75 * state.plungerCharge);
-      state.charging = false;
-      state.plungerCharge = 0;
+// An ERUPTION fires only when BOTH halves of the bargain are met: the
+// health bar empty (the tier's mouth hits banked) and every disc lit.
+function maybeErupt(world) {
+  if (world.discs.every(Boolean) && world.mouthHits >= eruptionRequirement(world)) {
+    erupt(world);
+  }
+}
+
+function awardJackpot(world, x, y) {
+  const pts = world.jackpot;
+  world.score += pts;
+  world.jackpot = JACKPOT_BASE;
+  world.jackpotFlash = 1.6;
+  addFloat(world, x, y + 90, `JACKPOT +${pts.toLocaleString('en-US')}`, 42, 1.8);
+  setMessage(world, 'JACKPOT!', 1.6);
+  world.events.push('jackpot');
+}
+
+// ------------------------------------------------------- anti-stuck rescue
+
+// Free a parked ball by lifting it clear of wherever it was caught and
+// dropping it just above one of the flipper bats, alternating sides.
+// The drop line touches nothing that scores on the way down - no
+// plate, bumper, ramp mouth or dragon mouth - so a rescue can never
+// farm points: the ball lands on its bat and is either played away or
+// rolls off the tip and drains, exactly as a live ball should.
+function rescueBall(world, ball) {
+  // The drop point matters twice over. It must score nothing on its
+  // own line - no ramp mouth, no dragon mouth, no bumper or plate
+  // within reach - so a plunger-only game cannot farm through
+  // rescues (a high drop into the bumper cluster paid out thousands
+  // per rescue). And it must not dribble: the first tuning drop sat
+  // just above a flipper and rolled the ball dead-centre into the
+  // drain gap at walking pace. From here - below the centre crater,
+  // between the plates, above a ramp mouth the falling ball cannot
+  // enter - the ball drops the length of the lower field and
+  // reaches the flippers at honest speed on one side or the other.
+  const dir = world.rng() < 0.5 ? -1 : 1;
+  ball.x = 300 + dir * 47;
+  ball.y = 430;
+  ball.vx = -dir * 40;
+  ball.vy = 60;
+  ball.trail.length = 0;
+  ball.stuckT = 0;
+  ball.stuckBox = null;
+}
+
+// Watch one ball for parking. A ball counts as parked when the RANGE of
+// its positions stays within 120 units on both axes for
+// PHYS.stuckSeconds while in play and off the plunger and off a ramp.
+// A held flipper only PAUSES the watch: a ball trapped beside a flipper
+// base must not have the evidence wiped by every flipper tap.
+function freeStuckBall(world, ball, inp, dt) {
+  if (!ball.live || ball.onPlunger || ball.ramp) {
+    ball.stuckT = 0;
+    ball.stuckBox = null;
+    return;
+  }
+  if (inp.left || inp.right) return;
+  const box = ball.stuckBox;
+  if (!box) {
+    ball.stuckBox = { minX: ball.x, maxX: ball.x, minY: ball.y, maxY: ball.y };
+    ball.stuckT = 0;
+    return;
+  }
+  box.minX = Math.min(box.minX, ball.x);
+  box.maxX = Math.max(box.maxX, ball.x);
+  box.minY = Math.min(box.minY, ball.y);
+  box.maxY = Math.max(box.maxY, ball.y);
+  if (box.maxX - box.minX > 120 || box.maxY - box.minY > 120) {
+    ball.stuckBox = { minX: ball.x, maxX: ball.x, minY: ball.y, maxY: ball.y };
+    ball.stuckT = 0;
+    return;
+  }
+  ball.stuckT += dt;
+  if (ball.stuckT < PHYS.stuckSeconds) return;
+  rescueBall(world, ball);
+}
+
+// ---------------------------------------------------------------- physics
+
+function collideSegment(ball, s) {
+  const ax = s.a[0], ay = s.a[1];
+  const dx = s.b[0] - ax, dy = s.b[1] - ay;
+  const len2 = dx * dx + dy * dy || 1;
+  let t = ((ball.x - ax) * dx + (ball.y - ay) * dy) / len2;
+  t = clamp(t, 0, 1);
+  const px = ax + dx * t, py = ay + dy * t;
+  let nx = ball.x - px, ny = ball.y - py;
+  const dist = Math.hypot(nx, ny);
+  const minDist = BALL_R + s.r;
+  if (dist >= minDist || dist === 0) return null;
+  nx /= dist; ny /= dist;
+  ball.x = px + nx * minDist;
+  ball.y = py + ny * minDist;
+  const vn = ball.vx * nx + ball.vy * ny;
+  if (vn < 0) {
+    const rest = s.kind === 'rail' ? PHYS.railRest : PHYS.wallRest;
+    ball.vx -= (1 + rest) * vn * nx;
+    ball.vy -= (1 + rest) * vn * ny;
+  }
+  return { nx, ny, kind: s.kind };
+}
+
+function collideCircle(ball, cx, cy, r, kick, rest = 0.35) {
+  let nx = ball.x - cx, ny = ball.y - cy;
+  const dist = Math.hypot(nx, ny);
+  const minDist = BALL_R + r;
+  if (dist >= minDist || dist === 0) return false;
+  nx /= dist; ny /= dist;
+  ball.x = cx + nx * minDist;
+  ball.y = cy + ny * minDist;
+  const vn = ball.vx * nx + ball.vy * ny;
+  if (vn < 0) {
+    ball.vx -= (1 + rest) * vn * nx;
+    ball.vy -= (1 + rest) * vn * ny;
+  }
+  if (kick) {
+    ball.vx += nx * kick;
+    ball.vy += ny * kick;
+  }
+  return true;
+}
+
+function collideFlipper(world, ball, side) {
+  const f = world.flippers[side];
+  const p = side === 'left' ? FLIPPERS.left : FLIPPERS.right;
+  const sign = side === 'left' ? 1 : -1;
+  const cos = Math.cos(f.angle), sin = Math.sin(f.angle);
+  const tipX = p.x + cos * FLIPPERS.len * sign;
+  const tipY = p.y + sin * FLIPPERS.len;
+  const midX = p.x + cos * FLIPPERS.len * 0.55 * sign;
+  const midY = p.y + sin * FLIPPERS.len * 0.55;
+  // The bat tapers, like the drawing: a thick base segment and a thin
+  // tip segment. The thin tip is what saves the drain gap - a ball
+  // dropping dead-centre cannot bridge both tips and saddle there,
+  // because the two tip caps are too small to hold it; it falls through
+  // into the drain as it should.
+  const base = { a: [p.x, p.y], b: [midX, midY], r: FLIPPERS.thick, kind: 'flipper' };
+  const tip = { a: [midX, midY], b: [tipX, tipY], r: FLIPPERS.thickTip, kind: 'flipper' };
+  const hit = collideSegment(ball, base) || collideSegment(ball, tip);
+  if (!hit) return;
+  const omega = f.omega * sign; // world-space angular velocity
+  if (Math.abs(omega) > 0.6) {
+    const rx = ball.x - p.x, ry = ball.y - p.y;
+    const svx = -omega * ry, svy = omega * rx;
+    const vn = ball.vx * hit.nx + ball.vy * hit.ny;
+    if (vn < svx * hit.nx + svy * hit.ny + 40) {
+      ball.vx += hit.nx * 60 + svx * 0.85;
+      ball.vy += hit.ny * 60 + svy * 0.85;
+      const sp = Math.hypot(ball.vx, ball.vy);
+      const minSp = 620;
+      if (sp < minSp) {
+        const push = Math.atan2(hit.ny, hit.nx);
+        ball.vx = Math.cos(push) * minSp;
+        ball.vy = Math.sin(push) * minSp - 120;
+      }
+      world.events.push('flip');
+    }
+  }
+}
+
+// Step one ball. Returns 'gone' when the ball left play this step
+// (drained or captured) so the caller stops stepping it.
+function stepBall(world, ball, dt) {
+  // Riding a ramp: follow the sampled path, no gravity or collisions.
+  // The ride is timed, so the ball is always released at the exit.
+  if (ball.ramp) {
+    const r = ball.ramp;
+    r.d += r.speed * dt;
+    const path = world.rampPaths[r.index];
+    if (r.d >= path.total) {
+      const ramp = RAMPS[r.index];
+      ball.x = ramp.exit.x; ball.y = ramp.exit.y;
+      ball.vx = ramp.exit.vx; ball.vy = ramp.exit.vy;
+      ball.ramp = null;
+      ball.h = 0;
+      addScore(world, SCORES.ramp, ramp.exit.x - 40, ramp.exit.y + 60, 34);
+      world.fireCount += 1;   // a completed ride is a BREATHE FIRE event
+      world.dragon.breath = Math.max(world.dragon.breath, 1.1);
+      world.events.push('ramp');
+    } else {
+      const pt = pathPoint(path, r.d);
+      ball.x = pt.x; ball.y = pt.y; ball.h = pt.h;
+      ball.vx = pt.tx * r.speed; ball.vy = pt.ty * r.speed;
+    }
+    return '';
+  }
+
+  // Where the ball started this step: the divider crossing clamp at
+  // the end of the step compares against this (see below).
+  const px = ball.x, py = ball.y;
+
+  ball.vy += PHYS.gravity * dt;
+  if (PHYS.drag) {
+    const k = Math.max(0, 1 - PHYS.drag * dt);
+    ball.vx *= k;
+    ball.vy *= k;
+  }
+  const sp = Math.hypot(ball.vx, ball.vy);
+  if (sp > PHYS.maxSpeed) {
+    ball.vx *= PHYS.maxSpeed / sp;
+    ball.vy *= PHYS.maxSpeed / sp;
+  }
+  ball.x += ball.vx * dt;
+  ball.y += ball.vy * dt;
+
+  // The arch: a circular constraint while the ball is in the top region.
+  if (ball.y < ARCH.cy) {
+    const dx = ball.x - ARCH.cx, dy = ball.y - ARCH.cy;
+    const dist = Math.hypot(dx, dy);
+    const maxD = ARCH.rIn - BALL_R;
+    if (dist > maxD) {
+      const nx = dx / dist, ny = dy / dist;
+      ball.x = ARCH.cx + nx * maxD;
+      ball.y = ARCH.cy + ny * maxD;
+      const vn = ball.vx * nx + ball.vy * ny;
+      if (vn > 0) {
+        ball.vx -= (1 + PHYS.wallRest) * vn * nx;
+        ball.vy -= (1 + PHYS.wallRest) * vn * ny;
+      }
+    }
+    // The orbit guide rail: a one-sided arc under the orbit lane.
+    const gd = Math.hypot(dx, dy);
+    const ang = Math.atan2(-dy, dx); // math convention, y up
+    if (ang > 0.26 && ang < Math.PI - 0.26) {
+      const band = ARCH.guideR;
+      if (Math.abs(gd - band) < BALL_R + 3 && gd > 120) {
+        const nx = dx / gd, ny = dy / gd;
+        const side = gd > band ? 1 : -1;
+        const target = band + side * (BALL_R + 3);
+        ball.x = ARCH.cx + nx * target;
+        ball.y = ARCH.cy + ny * target;
+        const vn = ball.vx * nx + ball.vy * ny;
+        if ((side > 0 && vn < 0) || (side < 0 && vn > 0)) {
+          ball.vx -= (1 + PHYS.railRest) * vn * nx;
+          ball.vy -= (1 + PHYS.railRest) * vn * ny;
+        }
+        // The rail is frictionless by design. A crown friction
+        // bleed was tried during the tuning pass (slowing orbit
+        // balls where the spinner's gate posts used to knock them
+        // off the crown): it starved the whole upper field - orbit
+        // returns hugged the far wall into the outlane and the
+        // shot sweep's feature rates collapsed - so the orbit runs
+        // clean and the posts' old braking job is left undone.
+      }
     }
   }
 
-  // Timers and decay.
-  if (state.saveTimer > 0) state.saveTimer = Math.max(0, state.saveTimer - dt);
-  if (state.comboTimer > 0) {
-    state.comboTimer -= dt;
-    if (state.comboTimer <= 0) {
-      state.comboChain = 0;
-      state.multiplier = 1;
-    }
+  // Straight side walls below the arch.
+  if (ball.x < WALL_L + BALL_R && ball.y >= ARCH.cy - 4) {
+    ball.x = WALL_L + BALL_R;
+    if (ball.vx < 0) ball.vx = -ball.vx * PHYS.wallRest;
   }
-  for (const bf of state.bumpers) bf.flash = Math.max(0, bf.flash - dt);
-  state.slingFlash[0] = Math.max(0, state.slingFlash[0] - dt);
-  state.slingFlash[1] = Math.max(0, state.slingFlash[1] - dt);
-  state.dragonFlash = Math.max(0, state.dragonFlash - dt);
-  state.craterFlash = Math.max(0, state.craterFlash - dt);
-  state.rampFlash[0] = Math.max(0, state.rampFlash[0] - dt);
-  state.rampFlash[1] = Math.max(0, state.rampFlash[1] - dt);
-  for (const s of state.stones) s.cool = Math.max(0, s.cool - dt);
-  if (state.flash) {
-    state.flash.t += dt;
-    if (state.flash.t >= state.flash.ttl) state.flash = null;
-  }
-  if (state.eruptionT > 0) {
-    state.eruptionT += dt;
-    if (state.eruptionT > 1.2) state.eruptionT = 0;
+  if (ball.x > WALL_R - BALL_R) {
+    ball.x = WALL_R - BALL_R;
+    if (ball.vx > 0) ball.vx = -ball.vx * PHYS.wallRest;
   }
 
-  // Particles and ambient embers.
-  const ps = state.particles;
-  for (let i = ps.length - 1; i >= 0; i--) {
-    const p = ps[i];
-    p.life += dt;
-    if (p.life >= p.ttl) { ps.splice(i, 1); continue; }
-    p.vy += 300 * dt;
+  // Segments (walls, rails, slingshot bodies and faces).
+  for (const s of SEGMENTS) {
+    const hit = collideSegment(ball, s);
+    if (hit && (s.kind === 'slingL' || s.kind === 'slingR')) {
+      const side = s.kind === 'slingL' ? 'left' : 'right';
+      // One kick per contact, gated by the flash timer, and only for a
+      // ball on the face's striking side: a ball sliding down the
+      // slingshot's outer edge must drop onto the sorting blade, not be
+      // blasted back into play.
+      if (world.slingFlash[side] <= 0 && hit.ny > 0.15) {
+        const dir = side === 'left' ? 1 : -1;
+        ball.vx += dir * 120 + (world.rng() - 0.5) * 60;
+        ball.vy += 60 + (world.rng() - 0.5) * 40;
+        addScore(world, SCORES.sling, ball.x, ball.y - 26, 0);
+        world.events.push('sling');
+        world.slingFlash[side] = 0.22;
+      }
+    }
+  }
+
+  // Posts.
+  for (const p of POSTS) collideCircle(ball, p.x, p.y, p.r, 0);
+
+  // The centre post. An ERUPTION latches it up for the rest of the
+  // ball (world.postUp); it also stands guard while the ball-save
+  // lamp is lit, so a fresh ball's first seconds are not lost straight
+  // down the middle before the save would even be spent.
+  if (world.postUp || (world.saveTimer > 0 && !world.saveUsed)) {
+    collideCircle(ball, CENTER_POST.x, CENTER_POST.y, CENTER_POST.r, 55);
+  }
+
+  // Pop bumpers: a wide, scattering kick whose downward part is damped,
+  // never amplified toward the drain. Each hit also builds the jackpot
+  // during normal play.
+  for (let i = 0; i < BUMPERS.length; i++) {
+    const bp = BUMPERS[i];
+    if (collideCircle(ball, bp.x, bp.y, BUMPER_R, bp.kick ?? 300, bp.rest ?? 0.35)) {
+      const ny = (ball.y - bp.y) / (BALL_R + BUMPER_R);
+      if (ball.vy > 0) ball.vy *= 0.62;
+      if (ny > 0.25) ball.vy -= 25;
+      // The calmed centre crater also sheds most of a low hit's
+      // sideways speed: balls leaving its underside drop toward one
+      // flipper instead of knifing across both flipper zones at
+      // slingshot height, which was this table's biggest drain
+      // pattern once the crater took the middle of the field.
+      if (bp.calm && ny > 0.25) ball.vx *= 0.55;
+      ball.vx += (world.rng() - 0.5) * 70;
+      if (world.bumperFlash[i] <= 0.05) {
+        addScore(world, SCORES.bumper * world.mult, bp.x, bp.y - BUMPER_R - 14, 0);
+        if (world.eruptionTimer <= 0) world.jackpot += JACKPOT_BUILD;
+        spawnBurst(world, ball.x, ball.y, 10, 'lava', 240);
+        world.events.push('bumper');
+      }
+      world.bumperFlash[i] = 0.28;
+      world.bumperRing[i] = 0.28;
+    }
+  }
+
+  // The dragon's mouth: the boss target.
+  if (world.mouthCool <= 0 &&
+      collideCircle(ball, MOUTH.x, MOUTH.y, MOUTH.r, 300)) {
+    world.mouthCool = 0.35;
+    // A small lateral shove away from the centre column. It used to
+    // be a hard 150 to stop a dead-centre ball settling into a
+    // mouth-and-centre-bumper trampoline, but the calmed centre
+    // crater (kick 230, restitution 0.12) cannot trampoline a ball
+    // back up to the mouth at all. At 70 the rebound stays near the
+    // axis and drops back into the middle of the field.
+    ball.vx += (ball.x < MOUTH.x ? -1 : 1) * 70 + (world.rng() - 0.5) * 80;
+    addScore(world, SCORES.mouth, MOUTH.x, MOUTH.y + 66, 30);
+    world.dragon.mouthFlash = 0.5;
+    world.dragon.breath = Math.max(world.dragon.breath, 0.8);
+    world.mouthHits += 1;
+    world.fireCount += 1;     // a mouth hit is a BREATHE FIRE event
+    spawnBurst(world, MOUTH.x, MOUTH.y + 16, 16, 'spark', 320);
+    world.events.push('dragon');
+    if (world.eruptionTimer > 0) awardJackpot(world, MOUTH.x, MOUTH.y);
+    maybeErupt(world);
+  }
+
+  // Rollover discs: a ball passing over an unlit disc lights it.
+  for (let i = 0; i < DISCS.length; i++) {
+    const d = DISCS[i];
+    const dist = Math.hypot(ball.x - d.x, ball.y - d.y);
+    if (dist < DISC_R + BALL_R - 2 && world.discCool[i] <= 0) {
+      world.discCool[i] = 0.6;
+      if (!world.discs[i]) {
+        world.discs[i] = true;
+        raiseMult(world);   // each lit disc feeds the field multiplier
+        addScore(world, SCORES.disc, d.x, d.y - 34, 0);
+        world.events.push('stone');
+        maybeErupt(world);
+      }
+    }
+  }
+
+  // Ramp entries: capture a fast, upward-moving ball at a mouth. The
+  // test runs BEFORE the drop plates on purpose: each mouth is a hole
+  // in the floor standing in the lower crescent of its plate's
+  // collision shell, and a ball rising from the flippers reaches the
+  // hole before the plate behind it - so the capture is tested first,
+  // exactly as the ball meets the two. (A ball arriving from any
+  // other direction is inside the plate's shell only after crossing
+  // the capture circle's lower approach, and a ball resting in the
+  // shell is the plate's business, not the ramp's.)
+  if (ball.vy < -60) {
+    for (let i = 0; i < RAMPS.length; i++) {
+      const e = RAMPS[i].entry;
+      const d = Math.hypot(ball.x - e.x, ball.y - e.y);
+      if (d < e.r) {
+        // The ride glides the ribbon at a clamped pace, slower than
+        // the ball's entry speed: the sweep of the ramp is the
+        // table's showcase moment, and the ride's duration is part
+        // of the table's rhythm (a ride is time the ball is safely
+        // in hand, which the ball-life balance leans on now that
+        // the mouths are small and rides are earned, not vacuumed).
+        const speed = clamp(Math.hypot(ball.vx, ball.vy), 380, 560);
+        ball.ramp = { index: i, d: 0, speed };
+        ball.h = RAMPS[i].samples[0][2];
+        world.events.push('rampstart');
+        return '';
+      }
+    }
+  }
+
+  // Drop plates: a solid hit knocks the plate flat.
+  for (let i = 0; i < PLATES.length; i++) {
+    const p = PLATES[i];
+    const st = world.plates[i];
+    if (st.down) continue;
+    const speed = Math.hypot(ball.vx, ball.vy);
+    if (collideCircle(ball, p.x, p.y, PLATE_R, 60)) {
+      if (speed > 240) {
+        st.down = true;
+        st.timer = PLATE_RESET;
+        addScore(world, SCORES.plate * world.mult, p.x, p.y - 40, 28);
+        spawnBurst(world, p.x, p.y, 10, 'spark', 220);
+        world.events.push('target');
+        if (world.plates.every((q) => q.down)) {
+          raiseMult(world);   // the completed set feeds the multiplier
+          world.score += SCORES.plateBonus;
+          addFloat(world, 300, 420, `BONUS +${SCORES.plateBonus.toLocaleString('en-US')}`, 34, 1.5);
+          setMessage(world, 'TARGET BONUS!', 1.4);
+        }
+      }
+    }
+  }
+
+  // The spinner gate: passing through spins the vane; the score comes
+  // from the revolutions it makes while it spins (see updateWorld).
+  {
+    const dist = Math.hypot(ball.x - SPINNER.x, ball.y - SPINNER.y);
+    if (dist < SPINNER.gateR && world.spinner.cool <= 0) {
+      world.spinner.cool = 0.4;
+      world.spinner.vel += clamp(sp * 0.022, 5, 17);
+      world.events.push('spinner');
+    }
+  }
+
+  // Inlane rollovers.
+  for (let i = 0; i < INLANES.length; i++) {
+    const s = INLANES[i];
+    const d = Math.hypot(ball.x - s.x, ball.y - s.y);
+    if (d < s.r + BALL_R - 4 && world.inlaneCool[i] <= 0) {
+      world.inlaneCool[i] = 0.8;
+      addScore(world, SCORES.inlane, s.x, s.y - 30, 0);
+      world.events.push('inlane');
+    }
+  }
+
+  // The LOCK dock: a ball rolling into the crater is captured. The
+  // dock is open only in single-ball play: while a multiball runs it
+  // holds nothing toward the next one. (Banking a lock during
+  // multiball made the next multiball cost a single capture, and a
+  // strong player looped multiball into multiball without the ball
+  // count ever advancing - the owner's rate target is about one
+  // multiball per game, which is what two fresh captures in
+  // single-ball play produce at this dock's measured capture rate.)
+  // The capture reach is the drawn crater's rim (LOCK.r + 12): a ball
+  // whose centre crosses the rim is visibly inside the crater.
+  {
+    const dist = Math.hypot(ball.x - LOCK.x, ball.y - LOCK.y);
+    const dockOpen = !world.multiball && world.locksHeld < 2;
+    if (dist < LOCK.r + 12 && dockOpen) {
+      captureBall(world, ball);
+      return 'gone';
+    }
+  }
+
+  // Flippers.
+  collideFlipper(world, ball, 'left');
+  collideFlipper(world, ball, 'right');
+
+  // The divider crossing clamp. Colliders near the plunger divider
+  // (the LOCK dock's rim, the right slingshot's kicks, the divider
+  // post) can shove a field ball across the divider line - and a
+  // two-sided segment cannot tell which side a ball belongs on, so
+  // the ball would end up trapped in the lane. The clamp compares
+  // where the ball STARTED this step with where the collisions left
+  // it: below the divider's top end (the one place a ball may
+  // legitimately cross), a ball that began the step on the field
+  // side is held on the field side, and a ball that began in the
+  // lane is held in the lane.
+  if (!ball.onPlunger && !ball.ramp && py >= 300) {
+    const fieldMax = DIVIDER_X - BALL_R - 3;
+    const laneMin = DIVIDER_X + BALL_R + 3;
+    if (px <= fieldMax && ball.x > fieldMax) {
+      ball.x = fieldMax;
+      if (ball.vx > 0) ball.vx = -ball.vx * PHYS.wallRest;
+    } else if (px >= laneMin && ball.x < laneMin) {
+      ball.x = laneMin;
+      if (ball.vx < 0) ball.vx = -ball.vx * PHYS.wallRest;
+    }
+  }
+
+  // The plunger lane catch: a weak launch falls back and re-seats.
+  if (!ball.onPlunger && ball.x > DIVIDER_X + 6 && ball.y > 690) {
+    if (ball.y >= PLUNGER.restY - 2 && ball.vy > 0) {
+      ball.y = PLUNGER.restY;
+      if (Math.hypot(ball.vx, ball.vy) < 340) {
+        ball.live = false;
+        ball.onPlunger = true;
+        ball.auto = false;
+        ball.x = PLUNGER.cx;
+        ball.vx = 0; ball.vy = 0;
+        return '';
+      }
+      ball.vy = -Math.abs(ball.vy) * 0.3;
+    }
+  }
+
+  // Drain (the plunger lane is excluded; its catch above handles it).
+  if ((ball.y - BALL_R > DRAIN_Y || ball.y > 830 || ball.x < -20 || ball.x > 620) &&
+      ball.x < DIVIDER_X) {
+    drainBall(world, ball);
+    return 'gone';
+  }
+  return '';
+}
+
+// Equal-mass elastic collisions between live balls: multiball balls
+// bounce off each other instead of ghosting through.
+function collideBallPairs(world) {
+  const live = liveBalls(world).filter((b) => !b.ramp);
+  for (let i = 0; i < live.length; i++) {
+    for (let j = i + 1; j < live.length; j++) {
+      const a = live[i], b = live[j];
+      let nx = b.x - a.x, ny = b.y - a.y;
+      const dist = Math.hypot(nx, ny);
+      const minDist = BALL_R * 2;
+      if (dist >= minDist || dist === 0) continue;
+      nx /= dist; ny /= dist;
+      const overlap = (minDist - dist) / 2;
+      a.x -= nx * overlap; a.y -= ny * overlap;
+      b.x += nx * overlap; b.y += ny * overlap;
+      const rvn = (b.vx - a.vx) * nx + (b.vy - a.vy) * ny;
+      if (rvn < 0) {
+        a.vx += rvn * nx; a.vy += rvn * ny;
+        b.vx -= rvn * nx; b.vy -= rvn * ny;
+      }
+    }
+  }
+}
+
+function launchBall(world, ball, charge) {
+  const speed = lerp(PLUNGER.minSpeed, PLUNGER.maxSpeed, charge);
+  ball.live = true;
+  ball.onPlunger = false;
+  ball.auto = false;
+  ball.x = PLUNGER.cx;
+  ball.y = PLUNGER.restY - 6;
+  ball.vx = 0;
+  ball.vy = -speed;
+  ball.trail.length = 0;
+  world.plunger.charge = 0;
+  // Every launch lights the save lamp for its window. It NEVER resets
+  // saveUsed - that is the whole of the v8 ball-save rule.
+  world.saveTimer = PHYS.saveSeconds;
+  world.events.push('launch');
+}
+
+// ---------------------------------------------------------------- update
+
+export function updateWorld(world, inp, dt) {
+  world.time += dt;
+
+  // One-shot commands.
+  if (inp.newGame) startGame(world);
+  if (inp.confirm && world.state !== 'playing') startGame(world);
+  if (inp.pause && world.state === 'playing') world.paused = !world.paused;
+  if (world.paused) return;
+
+  // Decay timers.
+  const decay = (v) => Math.max(0, v - dt);
+  world.comboTimer = decay(world.comboTimer);
+  if (world.comboTimer <= 0) world.chain = 0;
+  world.saveTimer = decay(world.saveTimer);
+  world.mouthCool = decay(world.mouthCool);
+  world.eruptionTimer = decay(world.eruptionTimer);
+  world.jackpotFlash = decay(world.jackpotFlash);
+  world.dragon.breath = decay(world.dragon.breath);
+  world.dragon.mouthFlash = decay(world.dragon.mouthFlash);
+  world.slingFlash.left = decay(world.slingFlash.left);
+  world.slingFlash.right = decay(world.slingFlash.right);
+  for (let i = 0; i < BUMPERS.length; i++) {
+    world.bumperFlash[i] = decay(world.bumperFlash[i]);
+    world.bumperRing[i] = decay(world.bumperRing[i]);
+  }
+  for (let i = 0; i < DISCS.length; i++) world.discCool[i] = decay(world.discCool[i]);
+  for (let i = 0; i < INLANES.length; i++) world.inlaneCool[i] = decay(world.inlaneCool[i]);
+  for (const p of world.plates) {
+    if (p.down) {
+      p.timer -= dt;
+      if (p.timer <= 0) { p.down = false; p.timer = 0; }
+    }
+  }
+  // The spinner: it spins down over a few seconds, and every full
+  // revolution it makes while spinning pays its score.
+  {
+    const s = world.spinner;
+    s.cool = decay(s.cool);
+    if (Math.abs(s.vel) > 0.01) {
+      s.angle += s.vel * dt;
+      s.revAcc += Math.abs(s.vel) * dt;
+      while (s.revAcc >= TAU) {
+        s.revAcc -= TAU;
+        world.score += SCORES.spinnerRev;
+        world.chain += 1;
+        world.comboTimer = PHYS.comboWindow;
+      }
+      s.vel *= Math.exp(-1.1 * dt);
+      if (Math.abs(s.vel) < 0.05) s.vel = 0;
+    }
+  }
+  if (world.message) {
+    world.message.t += dt;
+    if (world.message.t > world.message.life) world.message = null;
+  }
+  for (let i = world.floats.length - 1; i >= 0; i--) {
+    const f = world.floats[i];
+    f.t += dt;
+    if (f.t > f.life) world.floats.splice(i, 1);
+  }
+  for (let i = world.particles.length - 1; i >= 0; i--) {
+    const p = world.particles[i];
+    p.t += dt;
+    if (p.t > p.life) { world.particles.splice(i, 1); continue; }
+    p.vy += (p.kind === 'ember' ? -46 : 300) * dt;
     p.x += p.vx * dt;
     p.y += p.vy * dt;
   }
-  for (const e of state.embers) {
-    e.y -= e.speed * dt;
-    e.x += Math.sin(state.time * 0.9 + e.sway) * 6 * dt;
-    if (e.y < 66) {
-      e.y = 770;
-      e.x = randRange(state.rng, FIELD.left + 6, FIELD.divider - 6);
-    }
+
+  if (world.state !== 'playing') return;
+
+  // Queued serves (a multiball serve that found the plunger busy).
+  if (!plungerBall(world) && world.serveQueue.length > 0) {
+    serveBall(world, world.serveQueue.shift());
   }
 
-  if (state.screen !== 'play' || state.paused) return;
-
-  // Fire trail: remember where the ball has just been.
-  if (b.mode === 'play') {
-    b.trail.unshift({ x: b.x, y: b.y });
-    if (b.trail.length > 9) b.trail.length = 9;
-  } else {
-    b.trail.length = 0;
+  // Flippers chase their targets.
+  for (const side of ['left', 'right']) {
+    const f = world.flippers[side];
+    f.pressed = side === 'left' ? !!inp.left : !!inp.right;
+    const target = f.pressed ? FLIPPERS.up : FLIPPERS.rest;
+    const prev = f.angle;
+    const maxStep = FLIPPERS.swing * dt;
+    f.angle += clamp(target - f.angle, -maxStep, maxStep);
+    f.omega = dt > 0 ? (f.angle - prev) / dt : 0;
   }
 
-  // Riding a lava river: kinematic along the bezier, then released.
-  if (b.mode === 'ramp' && b.ramp) {
-    b.rampT += dt / RAMP_RIDE_SECONDS;
-    const ramp = b.ramp;
-    if (b.rampT >= 1) {
-      b.mode = 'play';
-      b.ramp = null;
-      b.x = ramp.p1.x;
-      b.y = ramp.p1.y;
-      b.vx = ramp.exitDir.x * ramp.exitSpeed;
-      b.vy = ramp.exitDir.y * ramp.exitSpeed;
-    } else {
-      const t = b.rampT * b.rampT * (3 - 2 * b.rampT);
-      const pos = bezier(ramp.p0, ramp.c, ramp.p1, t);
-      b.x = pos.x;
-      b.y = pos.y;
-      return;
+  // Plunger: hold to charge, release to launch. A ball served for
+  // multiball charges and launches itself.
+  const pb = plungerBall(world);
+  if (pb) {
+    if (pb.auto) {
+      pb.autoT += dt;
+      world.plunger.charge = Math.min(1, pb.autoT / 0.45);
+      if (pb.autoT >= 0.6) launchBall(world, pb, 0.85);
+    } else if (inp.plunger) {
+      world.plunger.charge = Math.min(1, world.plunger.charge + dt / PLUNGER.chargeTime);
+    } else if (world.plunger.held) {
+      launchBall(world, pb, world.plunger.charge);
+    }
+    if (pb.onPlunger) {
+      pb.x = PLUNGER.cx;
+      pb.y = PLUNGER.restY + world.plunger.charge * 15;
     }
   }
+  world.plunger.held = !!inp.plunger && !!pb && !pb.auto;
 
-  if (b.mode === 'play') {
-    b.vy += GRAVITY * dt;
-    const sp = Math.hypot(b.vx, b.vy);
-    if (sp > MAX_SPEED) {
-      b.vx = (b.vx / sp) * MAX_SPEED;
-      b.vy = (b.vy / sp) * MAX_SPEED;
-    }
-    b.x += b.vx * dt;
-    b.y += b.vy * dt;
+  // Ambient embers drifting up off the lava.
+  if (world.rng() < dt * 7) {
+    world.particles.push({
+      x: 40 + world.rng() * 520, y: 660 + world.rng() * 90,
+      vx: (world.rng() - 0.5) * 16, vy: -24 - world.rng() * 30,
+      t: 0, life: 2.2 + world.rng() * 2, size: 1.6 + world.rng() * 2.2, kind: 'ember',
+    });
+  }
 
-    // Rock walls and the top arch.
-    for (const w of WALLS) collideSegment(b, w[0], w[1], w[2], w[3], WALL_BOUNCE);
-    for (const s of archSegments()) collideSegment(b, s[0], s[1], s[2], s[3], WALL_BOUNCE);
+  // Physics in fixed substeps.
+  let remaining = dt;
+  while (remaining > 0) {
+    const step = Math.min(PHYS.substep, remaining);
+    for (const ball of [...world.balls]) {
+      if (ball.live) stepBall(world, ball, step);
+    }
+    collideBallPairs(world);
+    remaining -= step;
+    if (world.state !== 'playing') break;
+  }
 
-    // Crater bumpers kick hard and throw lava.
-    for (let i = 0; i < BUMPERS.length; i++) {
-      if (collideCircle(b, BUMPERS[i], 0.9, BUMPER_KICK)) onBumper(state, i);
+  // Trails and the anti-stuck safeguard, once per frame.
+  world.trailClock += dt;
+  if (world.trailClock >= 1 / 90) {
+    world.trailClock = 0;
+    for (const ball of world.balls) {
+      if (!ball.live) continue;
+      ball.trail.unshift({ x: ball.x, y: ball.y });
+      if (ball.trail.length > 26) ball.trail.pop();
     }
-    // Rock posts just bounce.
-    for (const p of POSTS) collideCircle(b, p, 0.5, 0);
-    // Dragon head and chest are the main target.
-    if (collideCircle(b, DRAGON_HEAD, 0.7, 340)) onDragon(state);
-    else if (collideCircle(b, DRAGON_CHEST, 0.7, 340)) onDragon(state);
-    // The central crater: an armed crater swallows the ball and erupts.
-    if (state.armed && dist(b.x, b.y, CRATER.x, CRATER.y) < 30) {
-      onEruption(state);
-    } else {
-      collideCircle(b, CRATER, 0.45, 0);
-    }
-    // Slingshots: any edge contact kicks the ball away from the centroid.
-    const slings = [SLING_LEFT, SLING_RIGHT];
-    for (let s = 0; s < 2; s++) {
-      const tri = slings[s];
-      const cx = (tri[0].x + tri[1].x + tri[2].x) / 3;
-      const cy = (tri[0].y + tri[1].y + tri[2].y) / 3;
-      for (let e = 0; e < 3; e++) {
-        const a = tri[e];
-        const c = tri[(e + 1) % 3];
-        if (collideSegment(b, a.x, a.y, c.x, c.y, 0.4)) {
-          const d = Math.max(1, dist(b.x, b.y, cx, cy));
-          b.vx = ((b.x - cx) / d) * SLING_KICK;
-          b.vy = Math.abs((b.y - cy) / d) * SLING_KICK * 0.7 + 120;
-          onSling(state, s);
-          break;
-        }
-      }
-    }
-    // Flippers.
-    for (const f of state.flippers) collideFlipper(state, f);
-
-    // MAGMA rollover stones (flat sensors, the ball rolls over them).
-    for (let i = 0; i < STONES.length; i++) {
-      const st = STONES[i];
-      if (dist(b.x, b.y, st.x, st.y) < st.r + BALL_R - 4) onStone(state, i);
-    }
-    // Lava ramp entries: a slow, downward ball near a mouth is captured.
-    if (b.mode === 'play') {
-      for (let i = 0; i < RAMPS.length; i++) {
-        const r = RAMPS[i];
-        if (b.vy > 40 && b.vx > -190 && b.vx < 190 &&
-            dist(b.x, b.y, r.entry.x, r.entry.y) < r.entry.r + BALL_R) {
-          b.mode = 'ramp';
-          b.ramp = r;
-          b.rampT = 0;
-          state.rampFlash[i] = 0.7;
-          addScore(state, SCORE.ramp, r.entry.x, r.entry.y);
-          state.events.push('ramp');
-          break;
-        }
-      }
-    }
-
-    if (b.y - BALL_R > FIELD.bottom) onDrain(state);
+  }
+  if (world.state === 'playing') {
+    for (const ball of [...world.balls]) freeStuckBall(world, ball, inp, dt);
   }
 }

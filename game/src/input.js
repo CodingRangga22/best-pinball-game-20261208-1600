@@ -1,88 +1,122 @@
 // KRAKATOA RISING - keyboard and pointer input.
-// Held keys drive the flippers and the plunger (hold Space to charge, release
-// to launch). One-shot presses (confirm, pause, mute, new game) are queued as
-// bit flags and consumed once by main.js. The side-panel buttons are hit-tested
-// here against the rectangles the renderer publishes, so what is drawn is
-// exactly what is clickable.
+// Held keys drive the flippers and the plunger (hold Space to charge,
+// release to launch). The mouse can do everything too: click PLAY or
+// PLAY AGAIN (or click the table) to start, hold a table half to flip,
+// and - while a ball rests in the plunger lane - press and hold on the
+// lane or on the ball itself to charge the plunger, releasing to
+// launch. Pointer positions are canvas (screen) coordinates; the
+// table's zones come from config's SCREEN map. One-shot presses are
+// queued as edge flags and consumed once by main.js.
 
-export const ACT_CONFIRM = 1;
-export const ACT_PAUSE = 2;
-export const ACT_MUTE = 4;
-export const ACT_NEW_GAME = 8;
+import { PANEL_BUTTON, SCREEN, VIEW } from './config.js';
 
-export function createInput(canvas, toLogical) {
-  const held = {
-    left: false,
-    right: false,
-    plunger: false,
+export function createInput(canvas, getContext) {
+  const held = { left: false, right: false, plunger: false };
+  const keys = { left: false, right: false, plunger: false };
+  const pointers = new Map(); // pointerId -> 'left' | 'right' | 'plunger'
+  const edges = { confirm: false, newGame: false, pause: false, mute: false };
+
+  function sync() {
+    let l = keys.left, r = keys.right, p = keys.plunger;
+    for (const role of pointers.values()) {
+      if (role === 'left') l = true;
+      else if (role === 'right') r = true;
+      else if (role === 'plunger') p = true;
+    }
+    held.left = l;
+    held.right = r;
+    held.plunger = p;
+  }
+
+  function toGame(e) {
+    const rect = canvas.getBoundingClientRect();
+    return {
+      x: (e.clientX - rect.left) * (VIEW.w / rect.width),
+      y: (e.clientY - rect.top) * (VIEW.h / rect.height),
+    };
+  }
+
+  function inRect(x, y, r) {
+    return x >= r.x && x <= r.x + r.w && y >= r.y && y <= r.y + r.h;
+  }
+
+  const KEYMAP = {
+    ArrowLeft: 'left', KeyZ: 'left',
+    ArrowRight: 'right', Slash: 'right',
+    Space: 'plunger',
   };
-  let actions = 0;
-  let buttons = []; // [{ x, y, w, h, act }] in logical coordinates
-
-  const LEFT_KEYS = new Set(['ArrowLeft', 'KeyZ']);
-  const RIGHT_KEYS = new Set(['ArrowRight', 'Slash']);
-  const PLUNGER_KEYS = new Set(['Space']);
 
   function onKeyDown(e) {
-    if (e.repeat) {
-      if (LEFT_KEYS.has(e.code) || RIGHT_KEYS.has(e.code) || PLUNGER_KEYS.has(e.code)) e.preventDefault();
+    const role = KEYMAP[e.code];
+    if (role) {
+      keys[role] = true;
+      sync();
+      e.preventDefault();
       return;
     }
-    if (LEFT_KEYS.has(e.code)) { held.left = true; e.preventDefault(); }
-    else if (RIGHT_KEYS.has(e.code)) { held.right = true; e.preventDefault(); }
-    else if (PLUNGER_KEYS.has(e.code)) { held.plunger = true; e.preventDefault(); }
-    else if (e.code === 'Enter') actions |= ACT_CONFIRM;
-    else if (e.code === 'KeyP') actions |= ACT_PAUSE;
-    else if (e.code === 'KeyM') actions |= ACT_MUTE;
-    else if (e.code === 'KeyN') actions |= ACT_NEW_GAME;
+    if (e.repeat) return;
+    if (e.code === 'Enter') edges.confirm = true;
+    else if (e.code === 'KeyN') edges.newGame = true;
+    else if (e.code === 'KeyP') edges.pause = true;
+    else if (e.code === 'KeyM') edges.mute = true;
   }
 
   function onKeyUp(e) {
-    if (LEFT_KEYS.has(e.code)) { held.left = false; e.preventDefault(); }
-    else if (RIGHT_KEYS.has(e.code)) { held.right = false; e.preventDefault(); }
-    else if (PLUNGER_KEYS.has(e.code)) { held.plunger = false; e.preventDefault(); }
+    const role = KEYMAP[e.code];
+    if (role) {
+      keys[role] = false;
+      sync();
+      e.preventDefault();
+    }
   }
 
   function onPointerDown(e) {
-    const p = toLogical(e.clientX, e.clientY);
-    for (const b of buttons) {
-      if (p.x >= b.x && p.x <= b.x + b.w && p.y >= b.y && p.y <= b.y + b.h) {
-        actions |= b.act;
-        return;
-      }
+    const pos = toGame(e);
+    const ctx = getContext();
+    if (ctx.state !== 'playing') {
+      // Start-of-game clicks: the panel button, or anywhere on the table.
+      if (inRect(pos.x, pos.y, PANEL_BUTTON)) edges.confirm = true;
+      else if (pos.x >= SCREEN.tableX - 10 && pos.x <= SCREEN.tableX + SCREEN.tableW + 10) edges.confirm = true;
+      return;
     }
-    // Taps on the table halves work the flippers, like a touchscreen cabinet.
-    if (p.x < 463) held.left = true;
-    else if (p.x < 940) held.right = true;
+    let role = null;
+    if (ctx.onPlunger) {
+      const onBall = Math.hypot(pos.x - ctx.ballX, pos.y - ctx.ballY) < 44;
+      if (pos.x >= SCREEN.plungerX || onBall) role = 'plunger';
+    }
+    if (!role && pos.x >= SCREEN.tableX - 20 && pos.x <= SCREEN.tableX + SCREEN.tableW + 20) {
+      role = pos.x < SCREEN.midX ? 'left' : 'right';
+    }
+    if (role) {
+      pointers.set(e.pointerId, role);
+      sync();
+      e.preventDefault();
+    }
   }
 
   function onPointerUp(e) {
-    const p = toLogical(e.clientX, e.clientY);
-    if (p.x < 463) held.left = false;
-    else if (p.x < 940) held.right = false;
-  }
-
-  function onBlur() {
-    held.left = false;
-    held.right = false;
-    held.plunger = false;
+    if (pointers.delete(e.pointerId)) sync();
   }
 
   window.addEventListener('keydown', onKeyDown);
   window.addEventListener('keyup', onKeyUp);
-  window.addEventListener('blur', onBlur);
   canvas.addEventListener('pointerdown', onPointerDown);
   window.addEventListener('pointerup', onPointerUp);
+  window.addEventListener('pointercancel', onPointerUp);
 
   return {
     held,
-    takeActions() {
-      const a = actions;
-      actions = 0;
-      return a;
+    take(name) {
+      const v = !!edges[name];
+      edges[name] = false;
+      return v;
     },
-    setButtons(list) {
-      buttons = list;
+    dispose() {
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('keyup', onKeyUp);
+      canvas.removeEventListener('pointerdown', onPointerDown);
+      window.removeEventListener('pointerup', onPointerUp);
+      window.removeEventListener('pointercancel', onPointerUp);
     },
   };
 }
