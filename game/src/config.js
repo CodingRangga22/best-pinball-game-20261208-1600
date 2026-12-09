@@ -39,8 +39,12 @@ export const VIEW = { w: 1280, h: 800 };
 export const LEFT_PANEL = { x: 8, y: 10, w: 280, h: 780 };
 export const RIGHT_PANEL = { x: 992, y: 10, w: 280, h: 780 };
 // The banner slot in the right panel: PLAY on start, PLAY AGAIN on end,
-// the MULTIBALL banner during play. Clickable.
-export const PANEL_BUTTON = { x: 1008, y: 478, w: 248, h: 68 };
+// the MULTIBALL banner during play. Clickable. Lifted from y 478 to
+// y 426 so the chrome balls and the CONTROLS guide under it (both are
+// anchored to this slot in the renderer) sit higher and the guide
+// clears the panel's lower border; input.js reads the same rect, so
+// the click zone moves with the drawing.
+export const PANEL_BUTTON = { x: 1008, y: 426, w: 248, h: 68 };
 // Screen-space pointer zones for input.js (the island table's bounds).
 export const SCREEN = { tableX: 292, tableW: 696, plungerX: 902, midX: 640 };
 

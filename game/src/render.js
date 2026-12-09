@@ -2028,6 +2028,41 @@ const TONE_COLORS = {
   idle: ['#8d7a5f', '#5d4c36'],
 };
 
+// One key-cap for the CONTROLS guide: a small rounded box with an
+// orange border, a darker base plate peeking out at the bottom for
+// depth, a lit top edge, and the key's legend centred on the face.
+function drawKeyCap(ctx, x, cy, w, legend) {
+  const h = 26;
+  const y = cy - h / 2;
+  ctx.save();
+  ctx.fillStyle = '#150a03';
+  ctx.beginPath();
+  ctx.roundRect(x, y + 2.5, w, h, 5);
+  ctx.fill();
+  const face = ctx.createLinearGradient(0, y, 0, y + h);
+  face.addColorStop(0, '#40260f');
+  face.addColorStop(1, '#241304');
+  ctx.fillStyle = face;
+  ctx.beginPath();
+  ctx.roundRect(x, y, w, h, 5);
+  ctx.fill();
+  ctx.strokeStyle = '#ff7a1e';
+  ctx.lineWidth = 2;
+  ctx.stroke();
+  ctx.strokeStyle = 'rgba(255,214,150,0.55)';
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  ctx.moveTo(x + 5, y + 3.5);
+  ctx.lineTo(x + w - 5, y + 3.5);
+  ctx.stroke();
+  ctx.fillStyle = '#ffe9c4';
+  ctx.font = '900 16px Arial, sans-serif';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText(legend, x + w / 2, cy + 1);
+  ctx.restore();
+}
+
 function drawLeftPanel(ctx, world) {
   const r = LEFT_PANEL;
   panelBox(ctx, r);
@@ -2158,12 +2193,12 @@ function drawRightPanel(ctx, world) {
       ctx.fillText(score, r.x + 84, ry + 1);
       ctx.textAlign = 'center';
     });
-    label('JACKPOT', r.y + 336);
+    label('JACKPOT', r.y + 322);
     ctx.fillStyle = '#ff8a1e';
     ctx.shadowColor = '#ff6a00';
     ctx.shadowBlur = 16;
     ctx.font = '900 50px "Arial Black", Arial, sans-serif';
-    ctx.fillText(formatScore(world.jackpot), cxr, r.y + 382);
+    ctx.fillText(formatScore(world.jackpot), cxr, r.y + 368);
     ctx.shadowBlur = 0;
   } else if (world.state === 'over') {
     // Game over: the final score lives in the panel now.
@@ -2182,14 +2217,14 @@ function drawRightPanel(ctx, world) {
       ctx.fillText('NEW HIGH SCORE!', cxr, r.y + 156);
       ctx.shadowBlur = 0;
     }
-    label('HIGH SCORE', r.y + 208);
+    label('HIGH SCORE', r.y + 200);
     ctx.fillStyle = '#f5ead2';
     ctx.font = '900 36px Arial, sans-serif';
-    ctx.fillText(formatScore(world.highScore), cxr, r.y + 246);
-    label('BALL', r.y + 316);
+    ctx.fillText(formatScore(world.highScore), cxr, r.y + 238);
+    label('BALL', r.y + 292);
     ctx.fillStyle = '#f5ead2';
     ctx.font = '900 38px Arial, sans-serif';
-    ctx.fillText(`${world.ballNum} / 3`, cxr, r.y + 354);
+    ctx.fillText(`${world.ballNum} / 3`, cxr, r.y + 330);
   } else {
   label('SCORE', r.y + 52);
   ctx.fillStyle = '#ffe9a8';
@@ -2203,23 +2238,23 @@ function drawRightPanel(ctx, world) {
     ctx.fillText(`COMBO x${mult}`, cxr, r.y + 144);
   }
 
-  label('JACKPOT', r.y + 172);
+  label('JACKPOT', r.y + 166);
   ctx.fillStyle = '#ff8a1e';
   ctx.shadowColor = '#ff6a00';
   ctx.shadowBlur = world.jackpotFlash > 0 ? 30 : 16;
   ctx.font = '900 50px "Arial Black", Arial, sans-serif';
-  ctx.fillText(formatScore(world.jackpot), cxr, r.y + 218);
+  ctx.fillText(formatScore(world.jackpot), cxr, r.y + 212);
   ctx.shadowBlur = 0;
 
-  label('HIGH SCORE', r.y + 284);
+  label('HIGH SCORE', r.y + 260);
   ctx.fillStyle = '#f5ead2';
   ctx.font = '900 36px Arial, sans-serif';
-  ctx.fillText(formatScore(world.highScore), cxr, r.y + 322);
+  ctx.fillText(formatScore(world.highScore), cxr, r.y + 298);
 
-  label('BALL', r.y + 380);
+  label('BALL', r.y + 348);
   ctx.fillStyle = '#f5ead2';
   ctx.font = '900 38px Arial, sans-serif';
-  ctx.fillText(`${world.ballNum} / 3`, cxr, r.y + 418);
+  ctx.fillText(`${world.ballNum} / 3`, cxr, r.y + 386);
   }
 
   // The banner slot: PLAY / PLAY AGAIN / MULTIBALL.
@@ -2256,6 +2291,53 @@ function drawRightPanel(ctx, world) {
   for (let i = 0; i < 3; i++) {
     drawChromeBall(ctx, cxr + (i - 1) * 54, by + bh + 44, 14, 14);
   }
+
+  // The controls guide lives in this panel now, under the banner
+  // and its three chrome balls, in every scene (the start scene's
+  // old one-line "Hold SPACE to launch" hint is gone - this block
+  // covers it). Every key the game actually answers to (see
+  // input.js - Z and the left arrow swing the left flipper, slash
+  // and the right arrow the right one, holding Space charges the
+  // plunger and releasing launches, P pauses, M mutes; holding a
+  // table half flips on pointer/touch). Same key-cap style as
+  // before, labels at the mission-name size of 23 px, everything
+  // left-aligned on the panels' usual x + 24 edge, the heading
+  // styled exactly like MISSIONS. Five rows: Mute has its own row
+  // (sharing one with Pause pushed its label to the panel's right
+  // edge). The SPACE cap is exactly the key column's width
+  // (two small caps plus their gap), never wider. The block is
+  // anchored to the banner slot (by), so it rides with the banner
+  // and the chrome balls as one group; the slot was lifted (see
+  // PANEL_BUTTON in config.js) and each scene's score stack above
+  // it tightened, so the block now ends well clear of the panel's
+  // lower border instead of crowding it.
+  ctx.textAlign = 'left';
+  ctx.fillStyle = '#ffd9a0';
+  ctx.font = '900 31px "Arial Black", Arial, sans-serif';
+  ctx.fillText('CONTROLS', r.x + 24, by + 156);
+  const KEY_W = 28;
+  const KEY_GAP = 5;
+  const COL_W = KEY_W * 2 + KEY_GAP;
+  const LABEL_X = r.x + 24 + COL_W + 13;
+  const CONTROL_ROWS = [
+    { keys: ['Z', '←'], label: 'Left flipper' },
+    { keys: ['/', '→'], label: 'Right flipper' },
+    { keys: ['SPACE'], label: 'Launch (hold)' },
+    { keys: ['P'], label: 'Pause' },
+    { keys: ['M'], label: 'Mute' },
+  ];
+  ctx.fillStyle = '#f5ead2';
+  ctx.font = '900 23px Arial, sans-serif';
+  CONTROL_ROWS.forEach((row, i) => {
+    const cy = by + 192 + i * 32;
+    let kx = r.x + 24;
+    row.keys.forEach((legend) => {
+      const w = legend === 'SPACE' ? COL_W : KEY_W;
+      drawKeyCap(ctx, kx, cy, w, legend);
+      kx += w + KEY_GAP;
+    });
+    ctx.fillText(row.label, LABEL_X, cy);
+  });
   ctx.restore();
 }
 
@@ -2269,6 +2351,29 @@ function drawEndOverlay(ctx, world) {
   trace(ctx, tableOutline(1.17));
   ctx.fillStyle = 'rgba(5,2,10,0.15)';
   ctx.fill();
+  ctx.restore();
+}
+
+// While a player-served ball waits on the plunger, a pulsing hint in
+// the right panel at the ball's own height points back at the lane:
+// hold Space to charge, release to launch. It lives in the panel, so
+// it never touches the table, and it vanishes the moment the ball
+// leaves the lane. Auto-served multiball balls launch themselves, so
+// they never show it.
+function drawPlungerHint(ctx, world) {
+  if (world.state !== 'playing') return;
+  const pb = world.balls.find((b) => b.onPlunger && !b.auto);
+  if (!pb) return;
+  const y = toScreen(PLUNGER.cx, PLUNGER.restY).y;
+  ctx.save();
+  ctx.globalAlpha = 0.72 + 0.28 * Math.sin(world.time * 5);
+  ctx.fillStyle = '#ffd9a0';
+  ctx.shadowColor = '#ff6a00';
+  ctx.shadowBlur = 12;
+  ctx.font = '900 20px Arial, sans-serif';
+  ctx.textAlign = 'left';
+  ctx.textBaseline = 'middle';
+  ctx.fillText('← HOLD SPACE', RIGHT_PANEL.x + 16, y);
   ctx.restore();
 }
 
@@ -2352,4 +2457,5 @@ export function drawFrame(ctx, world) {
 
   drawLeftPanel(ctx, world);
   drawRightPanel(ctx, world);
+  drawPlungerHint(ctx, world);
 }
