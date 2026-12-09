@@ -1,31 +1,98 @@
-// A working best-game-01 entry (Node 22, standard library only): the game is this directory's
-// game/ folder, plain static files a desktop browser loads offline (game/index.html and its ES
-// modules, no library and no network request), and the program hands it in. It copies game/ and
-// screenshots/ from beside this file to /output and writes /output/dossier.json, the summary the
-// judge reads, with the vendored make.fun library. A starting point, not a winner: Block Dodger, a
-// plain 2D canvas game where a paddle dodges falling blocks and catches coins, with a title screen,
-// score, lives and levels, game over and restart, flat colours and no sound. Build your own game
-// (any genre, any library you vendor under game/, or none), put your 3 or 4 PNG or JPEG screenshots
-// in screenshots/ (the first by name is the cover) and run it.
+// Krakatoa Rising - handover program (Node 22, standard library only).
 //
-// Serve it locally with `node serve.ts`, then open http://localhost:8080.
+// The game itself is the static game/ folder beside this file: a volcano pinball table a desktop
+// browser loads offline, no build step and no network request. This program is what hands the
+// entry in. Before anything is copied it runs a pre-flight pass over the entry as it stands on
+// disk (the page exists, the screenshots are real images within the gate's size cap, the vendored
+// dossier library is in place), then it copies game/ and screenshots/ into the output directory
+// file by file, logging every file and its size as it goes, and finally asks the vendored
+// make.fun library to write dossier.json, the summary the judge reads, over the copied tree.
+// After the write it re-reads dossier.json from disk and reports its size, so a local run shows
+// exactly what was handed in.
+//
 // Outside the grader's container, MAKEFUN_OUTPUT_DIR stands in for /output:
 //   mkdir -p out && MAKEFUN_OUTPUT_DIR=out node main.ts
 
-import { cpSync, existsSync, mkdirSync, writeFileSync } from 'node:fs';
-import { closeSync, lstatSync, openSync, readdirSync, readSync } from 'node:fs';
-import { join } from 'node:path';
+import { copyFileSync, existsSync, lstatSync, mkdirSync, readdirSync, statSync, writeFileSync } from 'node:fs';
+import { closeSync, openSync, readSync } from 'node:fs';
+import { join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { buildDossier } from './vendor/makefun-game.ts';
 import { DOSSIER_MAX_BYTES, DOSSIER_MAX_IMAGES, DossierError, GAME_PATH_MAX_BYTES, INDEX_HTML_MAX_BYTES, type DossierCaps } from './vendor/makefun-game.ts';
 
 const here = fileURLToPath(new URL('.', import.meta.url));
 const out = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
+const SHOT_MAX_BYTES = 262144; // 256 KiB, the gate's per-screenshot cap.
+
+// ---- pre-flight: refuse early, in plain words, before a single byte is copied ----
+
+function preflight(root: string): void {
+  const problems: string[] = [];
+  if (!existsSync(join(root, 'game', 'index.html'))) {
+    problems.push('game/index.html is missing: the page a browser opens must sit at game/\'s root');
+  }
+  if (!existsSync(join(root, 'vendor', 'makefun-game.ts'))) {
+    problems.push('vendor/makefun-game.ts is missing: the dossier library must be vendored beside main.ts');
+  }
+  const shotsDir = join(root, 'screenshots');
+  if (!existsSync(shotsDir)) {
+    problems.push('screenshots/ is missing: the entry hands in 3 or 4 screenshots of the game');
+  } else {
+    const shots = readdirSync(shotsDir, { withFileTypes: true })
+      .filter((e) => e.isFile() && !e.name.startsWith('.'))
+      .map((e) => e.name)
+      .sort();
+    if (shots.length < 3 || shots.length > 4) {
+      problems.push(`screenshots/ holds ${shots.length} image(s): the gate takes 3 or 4, the first by name the cover`);
+    }
+    for (const name of shots) {
+      const bytes = lstatSync(join(shotsDir, name)).size;
+      if (bytes > SHOT_MAX_BYTES) problems.push(`screenshots/${name} is ${bytes} bytes, over the ${SHOT_MAX_BYTES}-byte cap`);
+    }
+  }
+  if (problems.length > 0) {
+    throw new Error(`main.ts: pre-flight failed, nothing copied:\n${problems.map((p) => `  - ${p}`).join('\n')}`);
+  }
+  console.log('main.ts: pre-flight passed (game/index.html, screenshots, vendor library all in place)');
+}
+
+// ---- the copy: one file at a time, each one logged with its size ----
+
+function copyTreeLogged(from: string, to: string, label: string): { files: number; bytes: number } {
+  let files = 0;
+  let bytes = 0;
+  const walk = (src: string, dst: string): void => {
+    mkdirSync(dst, { recursive: true });
+    for (const entry of readdirSync(src, { withFileTypes: true })) {
+      const s = join(src, entry.name);
+      const d = join(dst, entry.name);
+      if (entry.isDirectory()) {
+        walk(s, d);
+      } else if (entry.isFile()) {
+        copyFileSync(s, d);
+        const size = statSync(d).size;
+        files++;
+        bytes += size;
+        console.log(`main.ts: copied ${label}/${relative(from, s)} (${size} bytes)`);
+      }
+    }
+  };
+  walk(from, to);
+  return { files, bytes };
+}
+
+// ---- hand the entry in ----
+
+preflight(here);
 
 mkdirSync(out, { recursive: true });
-cpSync(join(here, 'game'), join(out, 'game'), { recursive: true });
+const gameTotals = copyTreeLogged(join(here, 'game'), join(out, 'game'), 'game');
 mkdirSync(join(out, 'screenshots'), { recursive: true });
-if (existsSync(join(here, 'screenshots'))) cpSync(join(here, 'screenshots'), join(out, 'screenshots'), { recursive: true });
+let shotTotals = { files: 0, bytes: 0 };
+if (existsSync(join(here, 'screenshots'))) {
+  shotTotals = copyTreeLogged(join(here, 'screenshots'), join(out, 'screenshots'), 'screenshots');
+}
+console.log(`main.ts: copied ${gameTotals.files + shotTotals.files} files, ${gameTotals.bytes + shotTotals.bytes} bytes in all`);
 
 // The scorer's own caps (reference/gate.json): only text_max_bytes shapes the bytes; the others refuse an entry the
 // scorer would refuse (more than 4 screenshots or one over 256 KiB; more than 993 files in game/ or 48 MiB of game
@@ -43,6 +110,8 @@ try {
     join(out, 'dossier.json'),
     buildDossier(out, caps),
   );
+  const written = statSync(join(out, 'dossier.json')).size;
+  console.log(`main.ts: dossier.json written and re-read from disk (${written} bytes)`);
 } catch (err) {
   if (!(err instanceof DossierError)) throw err;
   // buildDossier stops at its first refusal; print every one, each path with the cap it is over, and exit 1. The
@@ -123,7 +192,7 @@ function dossierRefusals(dir: string, root: 'game' | 'app', caps: DossierCaps): 
     }
     const index = files.find((f) => f.path === 'index.html');
     if (directories.includes('index.html')) found.push(`dossier: ${root}/index.html is a directory, not the page`);
-    else if (index === undefined) found.push(`dossier: ${root}/index.html is missing (the page a browser opens, at ${root}/'s root)`);
+    else if (index === undefined) found.push(`dossier: ${root}/index.html is missing (the page a browser opens, at ${root}'s root)`);
     else if (index.bytes > INDEX_HTML_MAX_BYTES) found.push(`dossier cap: ${root}/index.html is ${n(index.bytes)} bytes (max ${n(INDEX_HTML_MAX_BYTES)})`);
   }
 
