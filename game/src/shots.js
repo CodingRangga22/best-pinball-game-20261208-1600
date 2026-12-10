@@ -14,8 +14,8 @@
 //          from the health bar, the ERUPTION mission ARMED, the V plate
 //          knocked flat, the top-left bumper caught mid-burst, the
 //          dragon breathing fire, the right flipper mid-swing.
-//   end:   game over at 312,500 - a new high score over the 250,000 the
-//          machine started with. The table stays bright under a thin
+//   end:   game over at 2,812,500 - a new high score over the 2,500,000
+//          the machine started with. The table stays bright under a thin
 //          overlay, the dragon sleeps, FINAL SCORE and NEW HIGH SCORE
 //          sit in the right panel, PLAY AGAIN waiting under them.
 
@@ -133,8 +133,8 @@ export function buildScene(name, seed = 1) {
 
   if (name === 'end') {
     world.state = 'over';
-    world.score = 312500;
-    world.highScore = 312500;
+    world.score = 2812500;
+    world.highScore = 2812500;
     world.newHigh = true;
     world.ballNum = 3;
     world.discs = [true, true, false];
