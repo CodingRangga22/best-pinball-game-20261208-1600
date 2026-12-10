@@ -16,7 +16,7 @@ import {
   ARCH, BALL_R, BUMPERS, BUMPER_R, CENTER_POST, DISCS, DISC_R, DIVIDER_X,
   DRAIN, FLIPPERS, GUIDE_LAMPS, INLANES, LEFT_PANEL, LOCK, MOUTH,
   MULT_INSERTS, PANEL_BUTTON, PLATES, PLUNGER, POSTS, RAMPS, RIGHT_PANEL,
-  SCORES, SEGMENTS, SPINNER, WALL_R,
+  SEGMENTS, SPINNER, WALL_R,
 } from './config.js';
 import { TAU, clamp, lerp, mulberry32, formatScore } from './random.js';
 import { comboMult, healthFrac, missions } from './world.js';
@@ -89,32 +89,113 @@ function tableOutline(uOut) {
   return pts;
 }
 
-// ------------------------------------------------------------ the sea
+// ------------------------------------------------------------ sunset sky
+// Preview variant: the blue sea behind the table becomes a burnt-orange
+// sunset sky with two erupting volcano silhouettes framing the dragon.
+// The gradient stays dark low down so the table, ball and lamps keep
+// their contrast; the volcanoes sit in the gaps between the panels and
+// the table, never under panel text or the title.
+
+function drawVolcano(ctx, rng, cx, peakY, baseY, halfBase) {
+  const craterHalf = halfBase * 0.16;
+  // Smoke plume: soft stacked puffs drifting up and sideways.
+  for (let i = 0; i < 9; i++) {
+    const f = i / 8;
+    const px = cx + f * halfBase * 0.55;
+    const py = peakY - 14 - f * 74;
+    const pr = 13 + f * 30;
+    const pg = ctx.createRadialGradient(px, py, 1, px, py, pr);
+    pg.addColorStop(0, `rgba(70,44,34,${0.34 - f * 0.16})`);
+    pg.addColorStop(1, 'rgba(70,44,34,0)');
+    ctx.fillStyle = pg;
+    ctx.beginPath();
+    ctx.arc(px, py, pr, 0, TAU);
+    ctx.fill();
+  }
+  // Cone silhouette with a jagged rim.
+  const pts = [];
+  const steps = 7;
+  for (let i = 0; i <= steps; i++) {
+    const f = i / steps;
+    pts.push({
+      x: cx - halfBase + (halfBase - craterHalf) * f,
+      y: baseY - (baseY - peakY) * Math.pow(f, 1.35) + (i > 0 && i < steps ? (rng() - 0.5) * 7 : 0),
+    });
+  }
+  for (let i = steps; i >= 0; i--) {
+    const f = i / steps;
+    pts.push({
+      x: cx + halfBase - (halfBase - craterHalf) * f,
+      y: baseY - (baseY - peakY) * Math.pow(f, 1.35) + (i > 0 && i < steps ? (rng() - 0.5) * 7 : 0),
+    });
+  }
+  const g = ctx.createLinearGradient(0, peakY, 0, baseY);
+  g.addColorStop(0, '#3a1608');
+  g.addColorStop(1, '#170a04');
+  fillPoly(ctx, pts, g);
+  // Glowing crater mouth.
+  ctx.save();
+  ctx.shadowColor = '#ff6a00';
+  ctx.shadowBlur = 18;
+  ctx.fillStyle = '#ffb347';
+  ctx.beginPath();
+  ctx.ellipse(cx, peakY + 2, craterHalf, craterHalf * 0.30, 0, 0, TAU);
+  ctx.fill();
+  ctx.fillStyle = '#fff0c0';
+  ctx.beginPath();
+  ctx.ellipse(cx, peakY + 2, craterHalf * 0.55, craterHalf * 0.17, 0, 0, TAU);
+  ctx.fill();
+  ctx.restore();
+  // Thin lava streams down both slopes.
+  ctx.save();
+  ctx.shadowColor = '#ff5a00';
+  ctx.shadowBlur = 7;
+  for (const dir of [-1, 1]) {
+    for (let s = 0; s < 2; s++) {
+      let x = cx + dir * craterHalf * (0.4 + s * 0.45);
+      let y = peakY + 6;
+      ctx.strokeStyle = s === 0 ? 'rgba(255,150,40,0.9)' : 'rgba(255,110,20,0.55)';
+      ctx.lineWidth = s === 0 ? 3 : 2;
+      ctx.beginPath();
+      ctx.moveTo(x, y);
+      const segs = 5;
+      for (let k = 0; k < segs; k++) {
+        x += dir * halfBase * (0.10 + rng() * 0.05);
+        y += (baseY - peakY) * (0.13 + rng() * 0.05);
+        ctx.lineTo(x, y);
+      }
+      ctx.stroke();
+    }
+  }
+  ctx.restore();
+}
 
 function drawSea(ctx, rng) {
   const g = ctx.createLinearGradient(0, 0, 0, 800);
-  g.addColorStop(0, '#041426');
-  g.addColorStop(0.55, '#07263f');
-  g.addColorStop(1, '#0a3355');
+  g.addColorStop(0, '#2e0f04');
+  g.addColorStop(0.30, '#8a3208');
+  g.addColorStop(0.52, '#c25a10');
+  g.addColorStop(0.72, '#5c2006');
+  g.addColorStop(1, '#1c0803');
   ctx.fillStyle = g;
   ctx.fillRect(0, 0, 1280, 800);
-  ctx.lineWidth = 1.4;
-  for (let i = 0; i < 240; i++) {
+  // Low sun glow behind the dragon, kept dim so the head stays readable.
+  const sun = ctx.createRadialGradient(CX, 210, 10, CX, 210, 340);
+  sun.addColorStop(0, 'rgba(255,170,70,0.30)');
+  sun.addColorStop(0.55, 'rgba(255,120,40,0.12)');
+  sun.addColorStop(1, 'rgba(255,120,40,0)');
+  ctx.fillStyle = sun;
+  ctx.fillRect(0, 0, 1280, 800);
+  // Twin erupting volcanoes in the gaps beside the table.
+  drawVolcano(ctx, rng, 348, 285, 575, 150);
+  drawVolcano(ctx, rng, 932, 285, 575, 150);
+  // Drifting embers instead of sea sparkle.
+  for (let i = 0; i < 90; i++) {
     const x = rng() * 1280;
     const y = rng() * 800;
-    const w = 4 + rng() * (6 + (y / 800) * 16);
-    ctx.strokeStyle = `rgba(120,190,235,${0.05 + rng() * 0.10})`;
+    ctx.fillStyle = `rgba(255,${150 + Math.floor(rng() * 70)},70,${0.10 + rng() * 0.25})`;
     ctx.beginPath();
-    ctx.moveTo(x, y);
-    ctx.lineTo(x + w, y);
-    ctx.stroke();
-  }
-  for (let i = 0; i < 70; i++) {
-    const x = rng() * 1280;
-    const y = rng() * 800;
-    ctx.fillStyle = `rgba(190,225,255,${0.10 + rng() * 0.22})`;
-    ctx.beginPath();
-    ctx.arc(x, y, 0.8 + rng() * 1.3, 0, TAU);
+    ctx.arc(x, y, 0.8 + rng() * 1.5, 0, TAU);
     ctx.fill();
   }
 }
@@ -123,10 +204,10 @@ function drawSea(ctx, rng) {
 
 function drawIsland(ctx, rng) {
   ctx.save();
-  ctx.shadowColor = 'rgba(90,170,255,0.55)';
+  ctx.shadowColor = 'rgba(255,120,40,0.50)';
   ctx.shadowBlur = 22;
   trace(ctx, tableOutline(1.26));
-  ctx.strokeStyle = 'rgba(130,200,255,0.20)';
+  ctx.strokeStyle = 'rgba(255,160,90,0.22)';
   ctx.lineWidth = 9;
   ctx.stroke();
   ctx.restore();
@@ -462,21 +543,21 @@ function drawFloorLamps(ctx, world) {
 // ------------------------------------------------------------ JACKPOT floor text
 
 function drawJackpotText(ctx, world) {
-  const c = toScreen(300, 545);
+  const c = toScreen(300, 535);
   const flash = world.jackpotFlash > 0;
   const pulse = flash ? 1 + 0.25 * Math.sin(world.jackpotFlash * 18) : 1;
   ctx.save();
   ctx.translate(c.x, c.y);
   ctx.transform(pulse, 0, 0, 0.9 * pulse, 0, 0);
-  ctx.font = '900 52px "Arial Black", Arial, sans-serif';
+  ctx.font = '900 64px "Arial Black", Arial, sans-serif';
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
   ctx.shadowColor = '#ff6a00';
   ctx.shadowBlur = flash ? 38 : 22;
   ctx.strokeStyle = '#4d0d00';
-  ctx.lineWidth = 9;
+  ctx.lineWidth = 11;
   ctx.strokeText('JACKPOT', 0, 0);
-  const g = ctx.createLinearGradient(0, -26, 0, 26);
+  const g = ctx.createLinearGradient(0, -32, 0, 32);
   g.addColorStop(0, '#ffe9a8');
   g.addColorStop(0.5, '#ffab2e');
   g.addColorStop(1, '#ff5a00');
@@ -1514,21 +1595,19 @@ function drawSpinner(ctx, world) {
   ctx.beginPath(); ctx.arc(vx, vy, 12.5 * s, 0, TAU); ctx.fill();
   ctx.fillStyle = '#ff8a1e';
   ctx.beginPath(); ctx.arc(vx, vy, 6.5 * s, 0, TAU); ctx.fill();
-  // The feature's name, lettered on the floor under the vane at a
-  // smaller size and tucked lower, into the pocket under the blue
-  // ramp's lower edge: clear of that edge and its rail above, of
-  // the L plate to the right, and of the JACKPOT lettering below.
-  ctx.font = `900 ${Math.round(26 * s)}px Arial, sans-serif`;
+  // The feature's name, lettered large on the floor under the vane,
+  // nudged left so the L plate never clips it.
+  ctx.font = `900 ${Math.round(31 * s)}px Arial, sans-serif`;
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
   ctx.shadowColor = '#ff8a1e';
   ctx.shadowBlur = 8;
   ctx.strokeStyle = 'rgba(8,3,0,0.8)';
   ctx.lineWidth = 5;
-  const ly = p.y + blade * 1.3 + 30 * s;
-  ctx.strokeText('SPIN', p.x - 24 * s, ly);
+  const ly = p.y + blade * 1.3 + 14 * s;
+  ctx.strokeText('SPIN', p.x - 30 * s, ly);
   ctx.fillStyle = '#ffe9c9';
-  ctx.fillText('SPIN', p.x - 24 * s, ly);
+  ctx.fillText('SPIN', p.x - 30 * s, ly);
   ctx.restore();
 }
 
@@ -1662,20 +1741,9 @@ function drawDropTarget(ctx, plate, down) {
   const s = scaleAt(t);
   ctx.save();
   if (down) {
-    // Knocked flat: the plate lies low on the floor as a slab with
-    // a clear dark front face under its front edge, so the down
-    // state reads as a dropped plate, not a glitch. Everything
-    // stays inside the old footprint (the shadow's extent).
     ctx.fillStyle = 'rgba(0,0,0,0.35)';
     ellipsePath(ctx, p.x + 4, p.y + 6, 36 * s, 11 * s);
     ctx.fill();
-    // The dark front face, hanging below the slab's front edge.
-    fillPoly(ctx, [
-      { x: p.x - 34 * s, y: p.y + 8 * s },
-      { x: p.x + 24 * s, y: p.y + 8 * s },
-      { x: p.x + 24 * s, y: p.y + 16 * s },
-      { x: p.x - 34 * s, y: p.y + 16 * s },
-    ], '#062a38');
     const slab = [
       { x: p.x - 34 * s, y: p.y + 8 * s },
       { x: p.x - 24 * s, y: p.y - 12 * s },
@@ -1691,11 +1759,17 @@ function drawDropTarget(ctx, plate, down) {
     ctx.translate(p.x, p.y - 2 * s);
     ctx.transform(1, 0, 0, 0.45, 0, 0);
     ctx.fillStyle = '#eafcff';
-    ctx.font = `900 ${Math.round(26 * s)}px Arial, sans-serif`;
+    ctx.font = `900 ${Math.round(30 * s)}px Arial, sans-serif`;
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
     ctx.fillText(plate.letter, 0, 0);
     ctx.restore();
+    fillPoly(ctx, [
+      { x: p.x - 12 * s, y: p.y + 10 * s },
+      { x: p.x - 12 * s, y: p.y + 2 * s },
+      { x: p.x + 12 * s, y: p.y + 2 * s },
+      { x: p.x + 12 * s, y: p.y + 10 * s },
+    ], '#083c4e');
     ctx.restore();
     return;
   }
@@ -2028,20 +2102,6 @@ function panelBox(ctx, rect) {
   ctx.restore();
 }
 
-// Sets ctx.font for a panel readout, shrinking the size down from
-// its base until the text fits maxW, so a long number can never
-// touch the panel edges. Callers pass the panel width minus a 16 px
-// margin on each side. Returns the size actually used.
-function fitFont(ctx, text, weight, size, family, maxW) {
-  let px = size;
-  ctx.font = `${weight} ${px}px ${family}`;
-  while (px > 10 && ctx.measureText(text).width > maxW) {
-    px -= 1;
-    ctx.font = `${weight} ${px}px ${family}`;
-  }
-  return px;
-}
-
 const TONE_COLORS = {
   done: ['#37e08b', '#2fe07a'],
   armed: ['#ff6a3a', '#ff4a12'],
@@ -2106,11 +2166,8 @@ function drawLeftPanel(ctx, world) {
   ctx.font = '900 31px "Arial Black", Arial, sans-serif';
   ctx.fillText('MISSIONS', r.x + 24, r.y + 158);
 
-  // Mission rows ride at a tightened pitch (104 -> 78) so the SHOT
-  // GUIDE fits under them; the names sit at 21 px so the longest one
-  // (LIGHT ALL MAGMA) clears the panel's right edge.
   missions(world).forEach((m, i) => {
-    const top = r.y + 190 + i * 78;
+    const top = r.y + 190 + i * 104;
     if (i > 0) {
       ctx.strokeStyle = 'rgba(255,170,80,0.18)';
       ctx.lineWidth = 1;
@@ -2134,52 +2191,16 @@ function drawLeftPanel(ctx, world) {
     ctx.arc(r.x + 32, top + 20, 4, 0, TAU);
     ctx.fill();
     ctx.fillStyle = '#f5ead2';
-    ctx.font = '900 21px Arial, sans-serif';
-    ctx.fillText(m.name, r.x + 56, top + 12);
+    ctx.font = '900 23px Arial, sans-serif';
+    ctx.fillText(m.name, r.x + 58, top + 12);
     ctx.fillStyle = color;
     ctx.font = '900 30px Arial, sans-serif';
-    ctx.fillText(m.status, r.x + 56, top + 46);
+    ctx.fillText(m.status, r.x + 58, top + 46);
   });
 
-  // SHOT GUIDE: what the table's shots pay, one line per target at
-  // 23 px, heading styled exactly like MISSIONS.
-  // Every value is the base award from SCORES in config.js - the
-  // number addScore() in world.js grants for that hit before the
-  // combo chain multiplier. Name on the left, value right-aligned
-  // on the panel's inner edge (a single run of name + value would
-  // overflow the panel for the longer names).
-  ctx.fillStyle = '#ffd9a0';
-  ctx.font = '900 31px "Arial Black", Arial, sans-serif';
-  ctx.fillText('SHOT GUIDE', r.x + 24, r.y + 509);
-  const GUIDE_ROWS = [
-    ['Blue ramp', SCORES.ramp],
-    ['Green ramp', SCORES.ramp],
-    ['Lock', SCORES.lock],
-    ['M-A-G', SCORES.disc],
-    ['Dragon mouth', SCORES.mouth],
-  ];
-  ctx.font = '900 23px Arial, sans-serif';
-  GUIDE_ROWS.forEach(([name, pts], i) => {
-    const cy = r.y + 543 + i * 26;
-    ctx.fillStyle = '#f5ead2';
-    ctx.textAlign = 'left';
-    ctx.fillText(name, r.x + 24, cy);
-    ctx.fillStyle = '#ff8a1e';
-    ctx.textAlign = 'right';
-    ctx.fillText(`+${formatScore(pts)}`, r.x + r.w - 24, cy);
-  });
-  ctx.textAlign = 'left';
-
-  // A small erupting cone under the shot guide. It keeps its exact
-  // drawing, scaled to 3/4 about its base and lowered so the guide
-  // fits above it with clear air on both sides (the panel has no
-  // room for both at full size).
+  // A small erupting cone under the missions.
   const vx = r.x + r.w / 2;
   const vy = r.y + 652;
-  ctx.save();
-  ctx.translate(vx, r.y + 768);
-  ctx.scale(0.75, 0.75);
-  ctx.translate(-vx, -(vy + 62));
   ctx.fillStyle = '#3a2312';
   ctx.beginPath();
   ctx.moveTo(vx - 74, vy + 62);
@@ -2211,7 +2232,6 @@ function drawLeftPanel(ctx, world) {
   ctx.fill();
   ellipsePath(ctx, vx + 24, vy - 46, 22, 8);
   ctx.fill();
-  ctx.restore();
   ctx.restore();
 }
 
@@ -2265,14 +2285,14 @@ function drawRightPanel(ctx, world) {
     // Game over: the final score lives in the panel now.
     label('FINAL SCORE', r.y + 52);
     ctx.fillStyle = '#ffe9a8';
-    fitFont(ctx, formatScore(world.score), 900, 47, '"Arial Black", Arial, sans-serif', r.w - 32);
+    ctx.font = '900 52px "Arial Black", Arial, sans-serif';
     ctx.shadowColor = '#ff6a00';
     ctx.shadowBlur = 20;
     ctx.fillText(formatScore(world.score), cxr, r.y + 104);
     ctx.shadowBlur = 0;
     if (world.newHigh) {
       ctx.fillStyle = '#ffb020';
-      fitFont(ctx, 'NEW HIGH SCORE!', 900, 24, '"Arial Black", Arial, sans-serif', r.w - 32);
+      ctx.font = '900 27px "Arial Black", Arial, sans-serif';
       ctx.shadowColor = '#ff9500';
       ctx.shadowBlur = 14;
       ctx.fillText('NEW HIGH SCORE!', cxr, r.y + 156);
@@ -2289,7 +2309,7 @@ function drawRightPanel(ctx, world) {
   } else {
   label('SCORE', r.y + 52);
   ctx.fillStyle = '#ffe9a8';
-  fitFont(ctx, formatScore(world.score), 900, 52, '"Arial Black", Arial, sans-serif', r.w - 32);
+  ctx.font = '900 59px "Arial Black", Arial, sans-serif';
   ctx.fillText(formatScore(world.score), cxr, r.y + 102);
 
   const mult = comboMult(world);

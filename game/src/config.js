@@ -333,7 +333,7 @@ export const PHYS = {
   wallRest: 0.32,
   railRest: 0.28,
   maxSpeed: 2500,
-  saveSeconds: 12.5,
+  saveSeconds: 10,
   comboWindow: 2.5,
   stuckSpeed: 26,      // (kept for reference; the watch uses the range box)
   stuckSeconds: 1.0,   // parked this long and the table frees the ball

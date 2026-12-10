@@ -10,7 +10,7 @@
 // multiball, the plunger lane, the ball save, the combo multiplier, the
 // building JACKPOT and the ERUPTION.
 //
-// BALL SAVE (the v8 rule): the save lamp lights for 12.5 seconds after
+// BALL SAVE (the v8 rule): the save lamp lights for 10 seconds after
 // every launch, but a rescue is earned at most ONCE per ball number -
 // world.saveUsed resets ONLY in startGame() and at the moment ballNum
 // increments. serveBall() and the plunger launch never touch it, so a
@@ -30,9 +30,7 @@
 // at once. Drained balls during multiball are simply lost; the ball
 // number ends only when the last live ball drains (the one-rescue save
 // rule still applies to that last ball). During multiball the dock can
-// hold at most one ball toward the next multiball. Once a multiball
-// has run on a ball number, the dock stays closed for the rest of that
-// number (mbThisNumber) - multiball can never chain inside one ball.
+// hold at most one ball toward the next multiball.
 //
 // FIELD MULTIPLIER: the multiplier shown by the floor inserts. It
 // starts at 1x, rises by 1 for each M-A-G disc lit and by 1 more when
@@ -116,7 +114,7 @@ export function createWorld(seed = 1) {
     paused: false,
     attract: false,           // staged start scene only: full attract lighting
     score: 0,
-    highScore: 2500000,
+    highScore: 250000,
     newHigh: false,
     ballNum: 1,
     chain: 0,                 // combo chain of quick scoring hits
@@ -135,7 +133,6 @@ export function createWorld(seed = 1) {
     jackpotFlash: 0,
     fireCount: 0,             // BREATHE FIRE events this game (ramps + mouth)
     locksHeld: 0,             // balls currently held in the LOCK dock
-    mbThisNumber: false,      // a multiball already ran on this ball number
     multiball: false,
     multiballDone: false,     // mission latch: multiball reached this game
     balls: [newBall()],
@@ -288,7 +285,6 @@ export function startGame(world) {
   world.fireCount = 0;
   world.locksHeld = 0;
   world.multiball = false;
-  world.mbThisNumber = false;
   world.multiballDone = false;
   world.newHigh = false;
   world.saveTimer = 0;
@@ -353,7 +349,6 @@ function drainBall(world, ball) {
   } else {
     world.ballNum += 1;
     world.saveUsed = false;  // reset point 2 of 2: a new ball number
-    world.mbThisNumber = false; // the dock reopens on a new ball number
     world.saveTimer = 0;
     world.mult = 1;          // the field multiplier dies with the ball
     world.postUp = false;    // the centre post drops with each new ball
@@ -392,7 +387,6 @@ function captureBall(world, ball) {
 
 function startMultiball(world) {
   world.multiball = true;
-  world.mbThisNumber = true; // one multiball per ball number, never chained
   world.multiballDone = true;
   world.locksHeld = 0;
   world.score += SCORES.multiball;
@@ -842,7 +836,7 @@ function stepBall(world, ball, dt) {
   // from the revolutions it makes while it spins (see updateWorld).
   {
     const dist = Math.hypot(ball.x - SPINNER.x, ball.y - SPINNER.y);
-    if (dist < SPINNER.gateR + 10 && world.spinner.cool <= 0) {
+    if (dist < SPINNER.gateR && world.spinner.cool <= 0) {
       world.spinner.cool = 0.4;
       world.spinner.vel += clamp(sp * 0.022, 5, 17);
       world.events.push('spinner');
@@ -861,21 +855,19 @@ function stepBall(world, ball, dt) {
   }
 
   // The LOCK dock: a ball rolling into the crater is captured. The
-  // dock is open only in single-ball play, and only until a multiball
-  // has run on the current ball number: while a multiball runs it
-  // holds nothing toward the next one, and once one has run the dock
-  // stays closed for the rest of that number. (Banking a lock during
+  // dock is open only in single-ball play: while a multiball runs it
+  // holds nothing toward the next one. (Banking a lock during
   // multiball made the next multiball cost a single capture, and a
   // strong player looped multiball into multiball without the ball
-  // count ever advancing - the owner's rate target is about one to
-  // two multiballs per game.) The capture reach (LOCK.r + 24) is
-  // wider than the drawn crater's rim (LOCK.r + 12): a ball is
-  // captured while its edge is still visibly inside the crater, never
-  // from outside the drawing.
+  // count ever advancing - the owner's rate target is about one
+  // multiball per game, which is what two fresh captures in
+  // single-ball play produce at this dock's measured capture rate.)
+  // The capture reach is the drawn crater's rim (LOCK.r + 12): a ball
+  // whose centre crosses the rim is visibly inside the crater.
   {
     const dist = Math.hypot(ball.x - LOCK.x, ball.y - LOCK.y);
-    const dockOpen = !world.multiball && world.locksHeld < 2 && !world.mbThisNumber;
-    if (dist < LOCK.r + 24 && dockOpen) {
+    const dockOpen = !world.multiball && world.locksHeld < 2;
+    if (dist < LOCK.r + 12 && dockOpen) {
       captureBall(world, ball);
       return 'gone';
     }
